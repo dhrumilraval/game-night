@@ -33,6 +33,9 @@ ${safe(read('src/engine.js'))}
 ${safe(read('src/cards.js'))}
 </script>
 <script>
+${safe(read('src/liars.js'))}
+</script>
+<script>
 ${safe(read('src/app.js'))}
 </script>
 </body>

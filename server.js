@@ -16,6 +16,7 @@ const path = require('path');
 const os = require('os');
 const Engine = require('./src/engine.js');
 require('./src/cards.js');
+require('./src/liars.js');
 
 const PORT = Number(process.env.PORT) || 8000;
 const INDEX = path.join(__dirname, 'index.html');

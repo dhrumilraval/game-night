@@ -449,7 +449,7 @@
         ${host && p.id !== s.you ? btn('Remove', 'kick', { target: p.id }, 'mini', { confirm: `Remove ${p.name}?` }) : ''}</li>`).join('')}
       </ul>${n < 2 ? '<p class="small muted">Waiting for friends to join…</p>' : ''}</section>
       <section class="card"><h3>Game</h3>
-        <div class="opts">${gameOpt('sh', 'Secret Hitler', '5–10 players', 'k-sh')}${gameOpt('mafia', 'Mafia', '4+ players', 'k-maf')}${gameOpt('poker', 'Texas Hold’em', '2–10 players', 'k-pok')}${gameOpt('teenpatti', 'Teen Patti', '2–10 players', 'k-tp')}${gameOpt('blackjack', 'Blackjack', '1–7 players vs the dealer', 'k-bj wide')}</div>
+        <div class="opts">${gameOpt('sh', 'Secret Hitler', '5–10 players', 'k-sh')}${gameOpt('mafia', 'Mafia', '4+ players', 'k-maf')}${gameOpt('poker', 'Texas Hold’em', '2–10 players', 'k-pok')}${gameOpt('teenpatti', 'Teen Patti', '2–10 players', 'k-tp')}${gameOpt('blackjack', 'Blackjack', '1–7 players vs the dealer', 'k-bj')}${gameOpt('liars', 'Liar’s Deck', '2–6 · Liar’s Bar style', 'k-liar')}</div>
         ${settingsHtml(s.gameType, host, n)}
         <button class="ghost block" data-act="toggleRules">${ui.rules ? 'Hide rules' : 'How to play'}</button>
         ${ui.rules ? rulesHtml(s.gameType) : ''}
@@ -523,7 +523,14 @@
       'Blackjack (an ace and a 10-value card) pays 3 to 2. Other wins pay 1 to 1 and ties get your bet back. The dealer must draw to 17.',
       'Split aces get one card each. A 21 after a split counts as 21, not blackjack. Chips are for fun only.',
     ];
-    return `<ol class="rules">${({ sh, mafia, poker, teenpatti: teen, blackjack })[type].map((r) => `<li>${r}</li>`).join('')}</ol>`;
+    const liars = [
+      'The deck has Kings, Queens, Aces and a few Jokers. Everyone gets 5 cards, and each round the app picks a table card (Kings, Queens or Aces).',
+      'On your turn, play 1–3 cards face down and claim they’re all the table card. Lying is allowed. Jokers count as anything.',
+      'The next player either plays their own cards or calls “Liar!” on you. The cards are flipped: if any isn’t the table card or a Joker, the player who played them loses. Otherwise the caller loses.',
+      'The loser pulls the trigger on their own revolver: 6 chambers, 1 bullet. Every survived pull makes the next one more likely to fire. Then a new round is dealt.',
+      'If everyone else is out of cards, you have to call Liar. Last one standing wins.',
+    ];
+    return `<ol class="rules">${({ sh, mafia, poker, teenpatti: teen, blackjack, liars })[type].map((r) => `<li>${r}</li>`).join('')}</ol>`;
   }
 
   /* ======================= SECRET HITLER ======================= */
@@ -942,11 +949,78 @@
       ${status}${dealNow}${btn('Leave the table', 'leaveTable', {}, 'ghost block', { confirm: 'Leave the table? You can sit back down later.' })}</section>`;
   }
 
+  /* ======================= LIAR'S DECK ======================= */
+  const LR = { K: ['K', 'King'], Q: ['Q', 'Queen'], A: ['A', 'Ace'], J: ['★', 'Joker'] };
+  const LPL = { K: 'Kings', Q: 'Queens', A: 'Aces' };
+  function lcard(r, cls, extra) {
+    if (!r) return `<span class="pc back ${cls || ''}"></span>`;
+    return `<span class="pc lc ${r === 'J' ? 'joker' : ''} ${cls || ''}" ${extra || ''}><b>${LR[r][0]}</b><small>${LR[r][1]}</small></span>`;
+  }
+  function chambers(pulls, dead) {
+    return `<span class="cyl" title="${pulls} of 6 pulled">${[1, 2, 3, 4, 5, 6].map((i) => `<i class="${i <= pulls ? (dead && i === pulls ? 'fired' : 'spent') : ''}"></i>`).join('')}</span>`;
+  }
+  function renderLiars() {
+    const g = state.game, me = g.me, you = state.you;
+    const over = g.phase === 'over' ? overBox(`${N(g.winner)} wins`, 'fas') : '';
+    const tableBanner = g.phase === 'over' ? '' : `<section class="card felt liar"><div class="feltrow"><span class="eyebrow">Round ${g.round} · table card</span>
+      <span class="pot">${LPL[g.table]}</span></div><div class="board">${lcard(g.table, 'md')}${lcard('J', 'md')}</div>
+      <p class="small center dim">Jokers count as ${LPL[g.table]} too.</p></section>`;
+    // what just happened
+    let news = '';
+    if (g.reveal && (g.phase === 'roulette' || (g.shot && g.shot.round === g.reveal.round && g.round === g.reveal.round + 1))) {
+      const r = g.reveal;
+      news = `<section class="card reveal ${r.liar ? 'lie' : 'truth'}"><div class="eyebrow">${N(r.caller)} called ${N(r.by)} a liar</div>
+        <h2>${r.liar ? `${N(r.by)} was lying!` : `${N(r.by)} told the truth!`}</h2>
+        <div class="board">${r.cards.map((c) => lcard(c, 'md', c !== r.table && c !== 'J' ? 'data-bad="1"' : '')).join('')}</div>
+        <p class="small muted">Table card was ${LPL[r.table]}. ${N(r.loser)} has to pull the trigger.</p>
+        ${g.shot && g.shot.round === r.round ? `<div class="shot ${g.shot.dead ? 'dead' : ''}">${g.shot.dead ? `💥 BANG. ${N(g.shot.who)} is out.` : `Click. ${N(g.shot.who)} survives.`}</div>` : ''}</section>`;
+    }
+    let panel = '';
+    if (g.phase === 'roulette') {
+      const gun = g.pulls[g.turn];
+      const odds = `1 in ${6 - gun}`;
+      panel = g.turn === you
+        ? `<section class="card panel act trigger"><h2>Your turn at the revolver</h2><p>${chambers(gun)} You’ve survived ${gun} pull${gun === 1 ? '' : 's'}. The odds this one fires are ${odds}.</p>
+          ${btn('Pull the trigger', 'pull', {}, 'danger block big-btn')}</section>`
+        : `<section class="card panel"><h2>${N(g.turn)} is at the revolver…</h2><p class="muted">${chambers(gun)} ${gun} of 6 pulled so far. Odds it fires: ${odds}.</p></section>`;
+    } else if (g.phase === 'play') {
+      const lp = g.lastPlay;
+      const lastTxt = lp ? `<b>${N(lp.by)}</b> played ${lp.count} card${lp.count > 1 ? 's' : ''} as ${lp.count > 1 ? LPL[g.table] : 'a ' + LR[g.table][1]}.` : 'Nobody has played yet this round.';
+      if (g.turn === you && me) {
+        const picks = (ui.picks || []).filter((i) => i < me.hand.length);
+        if (me.mustCall) {
+          panel = `<section class="card panel act"><h2>You have to call it</h2><p>${lastTxt} Everyone else is out of cards, so you must call Liar.</p>${btn('Liar!', 'call', {}, 'danger block big-btn')}</section>`;
+        } else {
+          panel = `<section class="card panel act"><h2>Your turn</h2><p class="small">${lastTxt}</p>
+            ${me.canCall ? btn(`Liar! (flip ${N(lp.by)}’s cards)`, 'call', {}, 'danger block big-btn', { confirm: `Call ${g.names[lp.by]} a liar? If they told the truth, you pull the trigger.` }) : ''}
+            <p class="small muted">${me.canCall ? 'Or tap' : 'Tap'} 1–3 cards to play as ${LPL[g.table]}:</p>
+            <div class="lhand">${me.hand.map((c, i) => `<button class="lpick ${picks.includes(i) ? 'up' : ''}" data-act="lpick" data-v="${i}">${lcard(c, 'lg')}</button>`).join('')}</div>
+            ${btn(picks.length ? `Play ${picks.length} card${picks.length > 1 ? 's' : ''} as ${LPL[g.table]}` : 'Select cards to play', 'play', { cards: picks }, 'primary block', { disabled: !picks.length })}</section>`;
+        }
+      } else {
+        panel = `<section class="card panel"><h2>${N(g.turn)}’s turn</h2><p class="small muted">${lastTxt}</p></section>`;
+      }
+    }
+    const myHand = me && g.phase !== 'over' && !(g.turn === you && g.phase === 'play' && !me.mustCall) && g.alive[you]
+      ? `<section class="card mine"><div class="eyebrow">Your hand (${me.hand.length})</div><div class="hand lhand-static">${me.hand.length ? me.hand.map((c) => lcard(c, 'md')).join('') : '<span class="muted">Empty</span>'}</div></section>` : '';
+    const dead = me && !g.alive[you] && g.phase !== 'over' ? '<div class="banner">You’re out. You can still watch the rest of the game.</div>' : '';
+    const players = `<section class="card"><h3>Players</h3><ul class="plist seats">${g.order.map((id) => {
+      const p = state.players.find((x) => x.id === id);
+      const cnt = g.counts[id];
+      return `<li class="${g.turn === id && g.phase !== 'over' ? 'turn' : ''} ${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span>
+        <span class="grow">${N(id)}${id === you ? ' <span class="muted">(you)</span>' : ''}<br><span class="small muted">${g.alive[id] ? `${cnt} card${cnt === 1 ? '' : 's'}` : 'out'}</span></span>
+        ${g.lastPlay && g.lastPlay.by === id && g.phase === 'play' ? `<span class="badge gold">played ${g.lastPlay.count}</span>` : ''}${chambers(g.pulls[id], !g.alive[id])}</li>`;
+    }).join('')}</ul><p class="small muted">The dots show each revolver’s chambers, one filled per survived pull.</p></section>`;
+    const tools = isHost() && g.phase !== 'over' ? `<div class="tools">${g.turn !== you ? btn(`Act for ${N(g.turn)} (if they’re away)`, 'forceResolve', {}, 'ghost block', { confirm: g.phase === 'roulette' ? 'Pull the trigger for them?' : 'Play one card for them (or call Liar if they must)?' }) : ''}
+      ${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone?' })}</div>` : '';
+    return header() + over + dead + tableBanner + news + panel + myHand + players + logBox(g.log) + tools;
+  }
+
   /* ======================= render loop ======================= */
   function phaseKey(g) {
     if (!g) return 'lobby';
     const h = g.hand || {};
-    return [g.id, g.phase, g.power, g.president, g.chancellor, g.round, g.vetoDenied, g.handNo, h.turn, h.street, h.currentBet, h.stake].join('|');
+    return [g.id, g.phase, g.power, g.president, g.chancellor, g.round, g.vetoDenied, g.handNo, h.turn, h.street, h.currentBet, h.stake, g.turn].join('|');
   }
   function render() {
     document.body.classList.toggle('night', !!(state && state.game && state.game.type === 'mafia' && state.game.phase === 'night'));
@@ -963,12 +1037,13 @@
       ui.notesSeen = g.me.notes.length;
     }
     const key = phaseKey(g);
-    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; ui.bet = null; }
-    const myTurn = !!(g && g.hand && g.me && (g.hand.turn === state.you || g.me.sideshowFrom || (g.type === 'blackjack' && g.me.legal && g.me.legal.some(Boolean))));
+    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; ui.bet = null; ui.picks = []; }
+    const myTurn = !!(g && g.me && ((g.type === 'liars' && g.turn === state.you && g.phase !== 'over') ||
+      (g.hand && (g.hand.turn === state.you || g.me.sideshowFrom || (g.type === 'blackjack' && g.me.legal && g.me.legal.some(Boolean))))));
     if (myTurn && !ui.myTurn) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
     ui.myTurn = myTurn;
     const y = window.scrollY;
-    app.innerHTML = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP, blackjack: renderBJ })[g.type]();
+    app.innerHTML = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP, blackjack: renderBJ, liars: renderLiars })[g.type]();
     window.scrollTo(0, y);
   }
 
@@ -987,6 +1062,12 @@
       case 'sel': ui.sel = d.v; return render();
       case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
       case 'raiseSet': ui.raiseTo = Number(d.v); return render();
+      case 'lpick': {
+        const i = Number(d.v); ui.picks = ui.picks || [];
+        if (ui.picks.includes(i)) ui.picks = ui.picks.filter((x) => x !== i);
+        else if (ui.picks.length < 3) ui.picks.push(i); else toast('You can play at most 3 cards');
+        return render();
+      }
       case 'betAdd': ui.bet = (ui.bet || 0) + Number(d.v); return render();
       case 'betSet': ui.bet = Number(d.v); return render();
       case 'copy':
