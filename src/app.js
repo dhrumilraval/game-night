@@ -1,0 +1,955 @@
+/* Phone app: networking (PeerJS / WebRTC) + all screens.
+ * One phone is the HOST: it runs Engine and holds the true game state.
+ * Every other phone is a GUEST: it sends actions and receives only its own private view. */
+(function () {
+  'use strict';
+  const PREFIX = 'lpgames-v1-';
+  const PEER_OPTS = window.LPG_PEER_OPTS || { debug: 0 };
+  const app = document.getElementById('app');
+  const store = {
+    get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } },
+    set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  };
+  let session = store.get('lpg-session'); // {role:'host'|'guest', code, pid, name}
+  let state = null;                         // the view this phone is allowed to see
+  const net = { status: 'idle', msg: '' };
+  const ui = { roleOpen: false, sel: null, key: '', rules: false, fullLog: false, homeMsg: '', gameId: null, notesSeen: 0 };
+
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function setSession(s) { session = s; store.set('lpg-session', s); }
+  function toast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg; t.classList.add('show');
+    clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2800);
+  }
+  /* Offline mode: the page was served by server.js on this Wi-Fi/hotspot, which runs the games. */
+  const LOCAL = window.LPG_LOCAL || null;
+  function joinUrl(code) {
+    const onThisDevice = /^(localhost|127\.|\[::1\])/.test(location.hostname);
+    if (LOCAL && onThisDevice && LOCAL.lan && LOCAL.lan[0]) return LOCAL.lan[0] + '/#' + code;
+    return location.href.split('#')[0] + '#' + code;
+  }
+  async function postJson(url, body) {
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { const e = new Error(j.error || 'Something went wrong'); e.status = r.status; throw e; }
+    return j;
+  }
+
+  /* ======================= HOST ======================= */
+  const Host = {
+    room: null, peer: null, conns: new Set(), retrying: false, fresh: false,
+    start(room, fresh) { this.room = room; this.fresh = !!fresh; this.save(); this.local(); this.open(); },
+    save() { store.set('lpg-host-room', this.room); },
+    open() {
+      net.status = 'connecting'; render();
+      const peer = new Peer(PREFIX + this.room.code, PEER_OPTS);
+      this.peer = peer;
+      peer.on('open', () => { this.fresh = false; net.status = 'online'; net.msg = ''; this.broadcast(); });
+      peer.on('connection', (c) => this.onConn(c));
+      peer.on('disconnected', () => {
+        if (this.peer !== peer || peer.destroyed) return;
+        net.status = 'reconnecting'; render();
+        setTimeout(() => { if (this.peer === peer && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 1500);
+      });
+      peer.on('error', (err) => {
+        if (this.peer !== peer) return;
+        if (err.type === 'peer-unavailable') return;
+        if (err.type === 'unavailable-id') {
+          if (this.fresh) { // code clash with some other group in the world: take a new code
+            this.room.code = Engine.makeCode(); setSession({ ...session, code: this.room.code });
+            location.hash = this.room.code; this.save();
+            return this.retry(100);
+          }
+          net.msg = 'Reclaiming your room… (takes a few seconds after a refresh)';
+          return this.retry(3000);
+        }
+        console.warn('host peer error', err.type, err);
+        this.retry(3000);
+      });
+    },
+    retry(delay) {
+      if (this.retrying) return;
+      this.retrying = true; net.status = 'reconnecting'; render();
+      try { this.peer && this.peer.destroy(); } catch (e) {}
+      this.conns.clear();
+      setTimeout(() => { this.retrying = false; if (session && session.role === 'host') this.open(); }, delay);
+    },
+    isConnected(pid, except) {
+      if (pid === this.room.hostId) return true;
+      for (const c of this.conns) if (c !== except && c.pid === pid && c.open) return true;
+      return false;
+    },
+    onConn(conn) {
+      this.conns.add(conn);
+      const drop = () => { if (this.conns.delete(conn)) this.broadcast(); };
+      conn.on('data', (m) => this.onMsg(conn, m));
+      conn.on('close', drop);
+      conn.on('error', drop);
+    },
+    onMsg(conn, m) {
+      if (!m || typeof m !== 'object') return;
+      if (m.t === 'hello') {
+        try {
+          const pid = Engine.join(this.room, { pid: m.pid, name: m.name }, (id) => this.isConnected(id, conn));
+          for (const c of this.conns) if (c !== conn && c.pid === pid) { try { c.close(); } catch (e) {} this.conns.delete(c); }
+          conn.pid = pid;
+          conn.send({ t: 'welcome', pid, code: this.room.code });
+          this.changed();
+        } catch (e) {
+          conn.send({ t: 'denied', msg: e.message });
+          setTimeout(() => { try { conn.close(); } catch (er) {} }, 600);
+        }
+      } else if (m.t === 'act' && conn.pid) {
+        const err = this.apply(conn.pid, m.a, true);
+        conn.send({ t: 'ack', id: m.id, error: err });
+        if (!err) this.changed();
+      }
+    },
+    apply(pid, a, deferBroadcast) {
+      try { Engine.handleAction(this.room, pid, a || {}); }
+      catch (e) { if (!(e instanceof Engine.GameError)) console.error(e); return e.message || 'Something went wrong'; }
+      if (!deferBroadcast) this.changed();
+      return null;
+    },
+    changed() {
+      this.save();
+      for (const c of this.conns) {
+        if (c.pid && !this.room.players.some((p) => p.id === c.pid)) {
+          try { c.send({ t: 'kicked' }); } catch (e) {}
+          setTimeout(() => { try { c.close(); } catch (e) {} }, 400);
+          c.pid = null;
+        }
+      }
+      this.broadcast();
+    },
+    broadcast() {
+      if (!this.room) return;
+      const isConn = (id) => this.isConnected(id);
+      for (const c of this.conns) {
+        if (c.pid && c.open) { try { c.send({ t: 'state', s: Engine.view(this.room, c.pid, isConn) }); } catch (e) {} }
+      }
+      this.local();
+    },
+    local() { state = Engine.view(this.room, this.room.hostId, (id) => this.isConnected(id)); render(); },
+    close() {
+      for (const c of this.conns) { try { c.send({ t: 'closed' }); } catch (e) {} }
+      const p = this.peer;
+      setTimeout(() => { try { p && p.destroy(); } catch (e) {} }, 300);
+      this.peer = null; this.room = null; this.conns.clear();
+      store.set('lpg-host-room', null);
+    },
+  };
+
+  /* ======================= GUEST ======================= */
+  const Guest = {
+    peer: null, conn: null, code: null, pid: null, name: null, tries: 0, timer: null, stopped: true,
+    pending: new Map(), seq: 0,
+    start(code, name, pid) { Object.assign(this, { code, name, pid, stopped: false, tries: 0 }); this.connect(); },
+    connect() {
+      if (this.stopped) return;
+      clearTimeout(this.timer); this.timer = null;
+      if (net.status !== 'online') { net.status = 'connecting'; render(); }
+      const p = this.peer;
+      if (!p || p.destroyed) {
+        const peer = new Peer(PEER_OPTS);
+        this.peer = peer;
+        peer.on('open', () => { if (this.peer === peer) this.dial(); });
+        peer.on('error', (e) => { if (this.peer === peer) this.onErr(e); });
+        peer.on('disconnected', () => {
+          setTimeout(() => { if (this.peer === peer && !peer.destroyed && peer.disconnected) { try { peer.reconnect(); } catch (e) {} } }, 1500);
+        });
+      } else if (p.open) this.dial();
+      else if (p.disconnected) { try { p.reconnect(); } catch (e) { this.schedule(); } }
+    },
+    dial() {
+      if (this.conn) { try { this.conn.close(); } catch (e) {} }
+      const conn = this.peer.connect(PREFIX + this.code, { reliable: true, serialization: 'json' });
+      this.conn = conn;
+      const t = setTimeout(() => { if (this.conn === conn && !conn.open) this.schedule(); }, 15000);
+      conn.on('open', () => { clearTimeout(t); this.tries = 0; conn.send({ t: 'hello', pid: this.pid, name: this.name }); });
+      conn.on('data', (m) => { if (this.conn === conn) this.onMsg(m); });
+      conn.on('close', () => { if (this.conn === conn) this.schedule(); });
+      conn.on('error', () => { if (this.conn === conn) this.schedule(); });
+    },
+    schedule() {
+      if (this.stopped || this.timer) return;
+      net.status = 'reconnecting'; render();
+      this.tries++;
+      this.timer = setTimeout(() => { this.timer = null; this.connect(); }, Math.min(1000 * this.tries, 5000));
+    },
+    onErr(e) {
+      if (e.type === 'peer-unavailable') net.msg = `Can’t reach room ${this.code} yet. Make sure the host’s phone has the game open with the screen on.`;
+      else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
+        net.msg = 'Connection trouble. Retrying…';
+        try { this.peer.destroy(); } catch (er) {}
+      } else console.warn('guest peer error', e.type, e);
+      this.schedule();
+    },
+    onMsg(m) {
+      if (!m || typeof m !== 'object') return;
+      switch (m.t) {
+        case 'welcome':
+          this.pid = m.pid; net.status = 'online'; net.msg = '';
+          setSession({ role: 'guest', code: this.code, pid: m.pid, name: this.name });
+          break;
+        case 'state': state = m.s; net.status = 'online'; net.msg = ''; render(); break;
+        case 'ack': { const cb = this.pending.get(m.id); if (cb) { this.pending.delete(m.id); cb(m.error); } break; }
+        case 'denied': goHome(m.msg); break;
+        case 'kicked': goHome('The host removed you from the room.'); break;
+        case 'closed': goHome('The host closed the room.'); break;
+      }
+    },
+    send(a) {
+      return new Promise((resolve) => {
+        if (!this.conn || !this.conn.open) return resolve('Not connected, reconnecting…');
+        const id = ++this.seq;
+        this.pending.set(id, resolve);
+        this.conn.send({ t: 'act', id, a });
+        setTimeout(() => { if (this.pending.has(id)) { this.pending.delete(id); resolve('The host didn’t answer. Try again.'); } }, 8000);
+      });
+    },
+    stop() {
+      this.stopped = true; clearTimeout(this.timer); this.timer = null;
+      try { this.peer && this.peer.destroy(); } catch (e) {}
+      this.peer = null; this.conn = null;
+    },
+  };
+
+  /* ======================= LOCAL SERVER (offline mode) ======================= */
+  const Local = {
+    es: null, code: null, pid: null, name: null, stopped: true, timer: null,
+    async start(code, name, pid) {
+      Object.assign(this, { code, name, pid, stopped: false });
+      clearTimeout(this.timer);
+      if (net.status !== 'online') { net.status = 'connecting'; render(); }
+      let r;
+      try { r = await postJson('/api/join', { room: code, name, pid }); }
+      catch (e) {
+        if (this.stopped) return;
+        if (e.status >= 400 && e.status < 500) return goHome(e.message);
+        net.status = 'reconnecting'; net.msg = 'Can’t reach the game server. Is it still running?'; render();
+        this.timer = setTimeout(() => this.start(code, name, pid), 2000);
+        return;
+      }
+      if (this.stopped) return;
+      this.pid = r.pid;
+      setSession({ role: 'local', code: r.room, pid: r.pid, name });
+      this.open();
+    },
+    open() {
+      if (this.es) this.es.close();
+      const es = new EventSource(`/events?room=${encodeURIComponent(this.code)}&pid=${encodeURIComponent(this.pid)}`);
+      this.es = es;
+      es.onmessage = (e) => {
+        let m; try { m = JSON.parse(e.data); } catch (er) { return; }
+        if (m.t === 'state') { state = m.s; net.status = 'online'; net.msg = ''; render(); }
+        else if (m.t === 'kicked') goHome('The host removed you from the room.');
+        else if (m.t === 'closed') goHome('The host closed the room.');
+      };
+      es.onerror = () => {
+        if (this.stopped || this.es !== es) return;
+        net.status = 'reconnecting'; render();
+        // the browser retries by itself; if the server refused the stream, rejoin from scratch
+        if (es.readyState === 2) { es.close(); this.timer = setTimeout(() => this.start(this.code, this.name, this.pid), 1500); }
+      };
+    },
+    async send(a) {
+      try { const r = await postJson('/api/action', { room: this.code, pid: this.pid, a }); return r.error || null; }
+      catch (e) { return e.status ? e.message : 'Can’t reach the game server. Try again.'; }
+    },
+    stop() { this.stopped = true; clearTimeout(this.timer); if (this.es) this.es.close(); this.es = null; },
+  };
+
+  function goHome(msg) {
+    Guest.stop(); Local.stop();
+    if (session && session.role === 'host') Host.close();
+    setSession(null); state = null; ui.homeMsg = msg || ''; net.status = 'idle'; net.msg = '';
+    history.replaceState(null, '', location.href.split('#')[0]);
+    render();
+  }
+
+  async function act(type, payload) {
+    const a = Object.assign({ type }, payload || {});
+    const err = session.role === 'host' ? Host.apply(session.pid, a) : session.role === 'local' ? await Local.send(a) : await Guest.send(a);
+    if (err) toast(err);
+    return err;
+  }
+
+  /* ======================= keep screen awake ======================= */
+  let wakeLock = null;
+  async function keepAwake() {
+    if (!session || !('wakeLock' in navigator) || document.visibilityState !== 'visible' || wakeLock) return;
+    try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !session) return;
+    keepAwake();
+    if (session.role === 'guest' && !(Guest.conn && Guest.conn.open)) { Guest.tries = 0; Guest.connect(); }
+    if (session.role === 'local' && (!Local.es || Local.es.readyState === 2)) Local.start(session.code, session.name, session.pid);
+    if (session.role === 'host' && Host.peer && Host.peer.disconnected && !Host.peer.destroyed) { try { Host.peer.reconnect(); } catch (e) { Host.retry(500); } }
+  });
+  window.addEventListener('beforeunload', (e) => {
+    if (session && session.role === 'host' && Host.room && Host.room.players.length > 1) { e.preventDefault(); e.returnValue = ''; }
+  });
+
+  /* ======================= helpers for views ======================= */
+  const N = (id) => {
+    if (id === 'skip') return 'Skip';
+    const g = state && state.game;
+    const n = (g && g.names[id]) || ((state && state.players.find((p) => p.id === id)) || {}).name || '?';
+    return esc(n);
+  };
+  const isHost = () => state && state.hostId === state.you;
+  function btn(label, action, payload, cls, o) {
+    o = o || {};
+    return `<button class="${cls || ''}" data-act="${action}" data-payload="${esc(JSON.stringify(payload || {}))}"` +
+      `${o.confirm ? ` data-confirm="${esc(o.confirm)}"` : ''}${o.disabled ? ' disabled' : ''}>${label}</button>`;
+  }
+  function picker(ids, action, label, cls, o) {
+    o = o || {};
+    const items = ids.map((id) => `<button class="pick ${ui.sel === id ? 'sel' : ''}" data-act="sel" data-v="${esc(id)}">${N(id)}</button>`).join('');
+    const ok = ui.sel && ids.includes(ui.sel);
+    return `<div class="picks">${items}</div>` +
+      btn(ok ? label.replace('%', N(ui.sel)) : 'Choose a player', action, { target: ui.sel }, `${cls || 'primary'} block`,
+        { disabled: !ok, confirm: ok && o.confirm ? o.confirm.replace('%', (state.game.names[ui.sel] || '')) : '' });
+  }
+  function header() {
+    const g = state.game;
+    const title = g ? Engine.GAMES[g.type].name : 'Lobby';
+    const me = state.players.find((p) => p.id === state.you);
+    const label = { online: 'Connected', connecting: 'Connecting', reconnecting: 'Reconnecting', idle: '' }[net.status];
+    return `<header class="top"><div><span class="brand">${title}</span><span class="sub">Room ${esc(state.code)} · ${esc(me ? me.name : '')}</span></div>` +
+      `<span class="net ${net.status}">${label}</span></header>` +
+      (net.status !== 'online' && net.msg ? `<div class="banner">${esc(net.msg)}</div>` : '');
+  }
+  function logBox(log) {
+    const items = log.slice().reverse();
+    const shown = ui.fullLog ? items : items.slice(0, 6);
+    return `<section class="card"><h3>What happened</h3><ol class="log">${shown.map((l) => `<li>${esc(l)}</li>`).join('')}</ol>` +
+      (items.length > 6 ? `<button class="ghost block" data-act="toggleLog">${ui.fullLog ? 'Show less' : 'Show all ' + items.length}</button>` : '') + '</section>';
+  }
+  function hostTools() {
+    if (!isHost()) return '';
+    const g = state.game;
+    if (g.phase === 'over') return '';
+    return `<div class="tools">${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone?' })}</div>`;
+  }
+  function overBox(title, cls) {
+    const g = state.game;
+    return `<section class="card over ${cls}"><div class="eyebrow">Game over</div><div class="big">${title}</div><p>${esc(g.winReason)}</p>` +
+      (isHost() ? `<div class="row">${btn('Play again', 'start', {}, 'primary')}${btn('Back to lobby', 'endGame', {}, '')}</div>`
+        : '<p class="muted small">Waiting for the host to start another round…</p>') + '</section>';
+  }
+  function notesHtml(notes) {
+    if (!notes.length) return '';
+    return `<div class="notes"><div class="eyebrow">Your secret info</div>${notes.map((n) => `<div>• ${esc(n)}</div>`).join('')}</div>`;
+  }
+  function roleCard(r, body, notes) {
+    if (!ui.roleOpen) {
+      return `<div class="rolecard closed" data-act="toggleRole"><div class="lock">Tap to see your secret role${notes.length ? ' and info' : ''}</div><div class="small">Hide your screen from the others first</div></div>`;
+    }
+    return `<div class="rolecard ${r.cls}" data-act="toggleRole"><div class="eyebrow">Your secret role</div><div class="role">${r.title}</div>` +
+      (r.sub ? `<div class="small">${r.sub}</div>` : '') + `<p>${body}</p>${notesHtml(notes)}<div class="small dim">Tap to hide</div></div>`;
+  }
+
+  /* ======================= HOME ======================= */
+  function renderHome() {
+    const code = (location.hash.slice(1) || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+    const name = store.get('lpg-name') || '';
+    app.innerHTML = `
+      <div class="hero">
+        <div class="cards-art" aria-hidden="true"><span class="c lib">L</span><span class="c fas">F</span><span class="c maf">M</span></div>
+        <h1>Party games for the phones in the room</h1>
+        <p class="lede">Secret Hitler, Mafia, Texas Hold’em and Teen Patti. One person makes a room and everyone else joins. No app to install.</p>
+        ${LOCAL ? '<p class="pill-ok">Offline mode: playing over this Wi-Fi or hotspot, no internet needed.</p>' : ''}
+      </div>
+      ${ui.homeMsg ? `<div class="banner">${esc(ui.homeMsg)}</div>` : ''}
+      <section class="card">
+        <label for="name">Your name</label>
+        <input id="name" maxlength="16" autocomplete="nickname" placeholder="e.g. Priya" value="${esc(name)}">
+      </section>
+      <section class="card ${code ? 'focus' : ''}">
+        <h2>Join a game</h2>
+        <label for="code">Room code</label>
+        <input id="code" maxlength="4" autocapitalize="characters" autocomplete="off" placeholder="ABCD" value="${esc(code)}" class="codein">
+        <button class="primary block" data-act="join">Join room</button>
+      </section>
+      <section class="card">
+        <h2>Host a game</h2>
+        <p class="muted small">${LOCAL ? 'The game runs on the server, so phones can lock their screens safely.' : 'Your phone runs the game, so keep this page open with the screen on.'}</p>
+        <button class="${code ? '' : 'primary'} block" data-act="host">Create a room</button>
+      </section>
+      <p class="foot">Secret Hitler is by Goat, Wolf &amp; Cabbage, CC BY-NC-SA 4.0. This is a fan-made helper for personal play.</p>`;
+  }
+  function readName() {
+    const el = document.getElementById('name');
+    const name = (el ? el.value : '').trim();
+    if (!name) { toast('Enter your name first'); el && el.focus(); return null; }
+    store.set('lpg-name', name);
+    return name;
+  }
+  function doHost() {
+    const name = readName(); if (!name) return;
+    if (LOCAL) {
+      postJson('/api/create', { name }).then((r) => {
+        setSession({ role: 'local', code: r.room, pid: r.pid, name });
+        ui.homeMsg = ''; location.hash = r.room;
+        Local.start(r.room, name, r.pid); keepAwake();
+      }).catch((e) => toast(e.status ? e.message : 'Can’t reach the game server.'));
+      return;
+    }
+    if (typeof Peer === 'undefined') return toast('Networking failed to load. Check your internet connection.');
+    const room = Engine.newRoom(null, name);
+    setSession({ role: 'host', code: room.code, pid: room.hostId, name });
+    ui.homeMsg = '';
+    location.hash = room.code;
+    Host.start(room, true);
+    keepAwake();
+  }
+  function doJoin() {
+    const name = readName(); if (!name) return;
+    const code = document.getElementById('code').value.trim().toUpperCase();
+    if (!/^[A-Z]{4}$/.test(code)) return toast('Room codes are 4 letters');
+    if (LOCAL) {
+      setSession({ role: 'local', code, pid: null, name });
+      ui.homeMsg = ''; state = null; net.msg = ''; location.hash = code;
+      Local.start(code, name, null); keepAwake();
+      return;
+    }
+    if (typeof Peer === 'undefined') return toast('Networking failed to load. Check your internet connection.');
+    setSession({ role: 'guest', code, pid: null, name });
+    ui.homeMsg = ''; state = null; net.msg = '';
+    location.hash = code;
+    Guest.start(code, name, null);
+    keepAwake();
+  }
+
+  /* ======================= LOBBY ======================= */
+  function lobby() {
+    const s = state, host = isHost(), n = s.players.length;
+    const url = joinUrl(s.code);
+    let qr = '';
+    try { const q = qrcode(0, 'M'); q.addData(url); q.make(); qr = q.createSvgTag({ cellSize: 4, margin: 2, scalable: true }); } catch (e) {}
+    const mod = Engine.GAMES[s.gameType];
+    const need = [mod.min, mod.max];
+    const ok = n >= need[0] && n <= need[1];
+    const gameOpt = (k, t, d, kind) => `<button class="opt ${kind} ${s.gameType === k ? 'sel' : ''}" ${host ? `data-act="setGame" data-payload="${esc(JSON.stringify({ game: k }))}"` : 'disabled'}><b>${t}</b><span>${d}</span></button>`;
+    return `${header()}
+      <section class="card invite">
+        <div class="qr">${qr}</div>
+        <div><div class="eyebrow">Room code</div><div class="code">${esc(s.code)}</div>
+        <p class="small muted">Scan the code with a phone camera, or open this page and type the room code.</p>
+        ${LOCAL && /^(localhost|127\.)/.test(location.hostname) && !(LOCAL.lan && LOCAL.lan.length) ? '<p class="small warn">This QR code points to “localhost”, which other phones can’t open. Open this page using this device’s Wi-Fi address instead (shown where you started the server).</p>' : ''}
+        <button class="ghost small" data-act="copy" data-v="${esc(url)}">Copy invite link</button></div>
+      </section>
+      <section class="card"><h3>Players · ${n}</h3><ul class="plist">${s.players.map((p) => `
+        <li><span class="dot ${p.connected ? '' : 'off'}"></span><span class="grow">${esc(p.name)}${p.id === s.you ? ' <span class="muted">(you)</span>' : ''}</span>
+        ${p.id === s.hostId ? '<span class="badge gold">Host</span>' : ''}
+        ${host && p.id !== s.you ? btn('Remove', 'kick', { target: p.id }, 'mini', { confirm: `Remove ${p.name}?` }) : ''}</li>`).join('')}
+      </ul>${n < 2 ? '<p class="small muted">Waiting for friends to join…</p>' : ''}</section>
+      <section class="card"><h3>Game</h3>
+        <div class="opts">${gameOpt('sh', 'Secret Hitler', '5–10 players', 'k-sh')}${gameOpt('mafia', 'Mafia', '4+ players', 'k-maf')}${gameOpt('poker', 'Texas Hold’em', '2–10 players', 'k-pok')}${gameOpt('teenpatti', 'Teen Patti', '2–10 players', 'k-tp')}</div>
+        ${settingsHtml(s.gameType, host, n)}
+        <button class="ghost block" data-act="toggleRules">${ui.rules ? 'Hide rules' : 'How to play'}</button>
+        ${ui.rules ? rulesHtml(s.gameType) : ''}
+      </section>
+      ${host ? btn(ok ? 'Start game' : `Needs ${need[0]}${need[1] < 20 ? '–' + need[1] : '+'} players (have ${n})`, 'start', {}, 'primary block big-btn', { disabled: !ok })
+        : '<p class="center muted">Waiting for the host to start…</p>'}
+      <div class="tools">${host ? btn('Close room', 'closeRoom', {}, 'ghost block', { confirm: 'Close the room for everyone?' })
+        : btn('Leave room', 'leave', {}, 'ghost block', { confirm: 'Leave this room?' })}</div>`;
+  }
+  function settingsHtml(type, host, n) {
+    const st = state.settings[type] || {};
+    const opts = (Engine.GAMES[type].options) || {};
+    const auto = Engine.mafiaAuto(n);
+    const LBL = {
+      mafia: { mafiaCount: ['Mafia players', (v) => (v ? v : `Auto (${auto})`)], doctor: ['Doctor'], detective: ['Detective'], reveal: ['Reveal roles when someone dies'] },
+      poker: { stack: ['Starting chips', (v) => v], blinds: ['Blinds', (v) => v], rebuy: ['Allow rebuys'] },
+      teenpatti: { stack: ['Starting chips', (v) => v], boot: ['Boot (everyone pays to play a hand)', (v) => v], potLimit: ['Pot limit', (v) => (v ? `${v * st.boot} (${v}× boot)` : 'No limit')], rebuy: ['Allow rebuys'] },
+    }[type];
+    if (!LBL) return '';
+    const keys = Object.keys(LBL);
+    if (!host) {
+      return `<p class="small muted">${keys.map((k) => {
+        const [label, f] = LBL[k];
+        return typeof st[k] === 'boolean' ? (st[k] ? label : '') : `${label.split(' (')[0]}: ${f(st[k])}`;
+      }).filter(Boolean).join(' · ')}</p>`;
+    }
+    return `<div class="settings">${keys.map((k) => {
+      const [label, f] = LBL[k];
+      const attrs = `data-opt="${k}" data-game="${type}"`;
+      if (typeof st[k] === 'boolean') return `<label class="check"><input type="checkbox" ${attrs} ${st[k] ? 'checked' : ''}> ${label}</label>`;
+      return `<label>${label}<select ${attrs}>${opts[k].map((v) => `<option value="${esc(v)}" ${String(st[k]) === String(v) ? 'selected' : ''}>${esc(f(v))}</option>`).join('')}</select></label>`;
+    }).join('')}</div>`;
+  }
+  function rulesHtml(type) {
+    const sh = [
+      'Everyone is secretly a Liberal or a Fascist. One Fascist is Hitler. Fascists know each other; Hitler only knows them in 5–6 player games.',
+      'Each round the President nominates a Chancellor and everyone votes Ja or Nein. More than half must say Ja.',
+      'If elected, the President draws 3 policies and discards one. The Chancellor discards one more and enacts the last.',
+      'Some Fascist policies give the President a power: peek at the deck, investigate a player, call a special election, or execute someone.',
+      'Liberals win with 5 Liberal policies or by executing Hitler. Fascists win with 6 Fascist policies, or by electing Hitler Chancellor once 3 Fascist policies are down.',
+      'Three failed votes in a row enact the top policy automatically. The last elected President and Chancellor can’t be the next Chancellor.',
+      'Talk, accuse and lie out loud. The phones only handle the secret parts.',
+    ];
+    const mafia = [
+      'Everyone is secretly Mafia, Doctor, Detective or Villager. The Mafia know each other.',
+      'At night every living player taps a choice, so no one can tell who has a special role. Mafia pick a victim, the Doctor protects someone and the Detective checks someone. Villagers just pick a suspect for show.',
+      'In the morning the app announces who died. Then discuss and vote. The player with the most votes is out, but a tie or too many skips means nobody leaves.',
+      'The Town wins when every Mafia member is gone. The Mafia win once they equal or outnumber everyone else.',
+      'Dead players can see every role. No hints!',
+    ];
+    const poker = [
+      'Everyone gets two private cards. Five shared cards come out in stages: the flop (3), the turn (1) and the river (1).',
+      'The two players left of the dealer post the small and big blinds. Betting goes around after each stage: fold, check, call, bet or raise.',
+      'Make the best five-card hand from your two cards and the five shared cards. Best hand at showdown takes the pot, or win by making everyone else fold.',
+      'Hands from best to worst: straight flush, four of a kind, full house, flush, straight, three of a kind, two pair, pair, high card.',
+      'Chips are for fun only. Your stack carries over from hand to hand. Run out and you can rebuy if the host allows it.',
+    ];
+    const teen = [
+      'Everyone pays the boot and gets three cards face down. You can play blind (without looking) or look at your cards to become “seen”.',
+      'On your turn, a blind player bets the current stake and a seen player bets double (chaal). Raising doubles the stake. You can pack (fold) at any time.',
+      'Side show: a seen player can pay a chaal and ask the previous seen player to compare cards privately. If they accept, the weaker hand packs.',
+      'Show: when only two players are still betting, either can pay to see both hands. The best hand wins the pot, and the player who asked loses a tie.',
+      'Hands from best to worst: trail (three of a kind), pure sequence, sequence, color, pair, high card. A-K-Q is the top sequence, then A-2-3.',
+      'Chips are for fun only. If the pot reaches the pot limit, everyone left shows their cards.',
+    ];
+    return `<ol class="rules">${({ sh, mafia, poker, teenpatti: teen })[type].map((r) => `<li>${r}</li>`).join('')}</ol>`;
+  }
+
+  /* ======================= SECRET HITLER ======================= */
+  const POWER_SHORT = { peek: 'Peek', investigate: 'Investigate', special: 'Special election', kill: 'Execute' };
+  const POWER_LONG = {
+    peek: 'Look at the top three policies of the deck.',
+    investigate: 'Choose a player to see their party membership.',
+    special: 'Choose anyone to be the next Presidential Candidate.',
+    kill: 'Execute a player. If it’s Hitler, the Liberals win.',
+  };
+  function policyCards(hand, selectable) {
+    return `<div class="policies">${hand.map((c, i) => `<button class="policy ${c} ${selectable && ui.sel === String(i) ? 'sel' : ''}" ${selectable ? `data-act="sel" data-v="${i}"` : 'disabled'}><span class="pt">${c === 'L' ? 'Liberal' : 'Fascist'}</span><span class="ps">policy</span></button>`).join('')}</div>`;
+  }
+  function shPanel(g) {
+    const me = g.me, you = state.you;
+    const isPres = you === g.president, isChan = you === g.chancellor;
+    const alive = me && g.alive[you];
+    const wait = (h, p) => `<section class="card panel"><h2>${h}</h2><p class="muted">${p}</p></section>`;
+    if (g.phase === 'over') return '';
+    let deadNote = me && !alive ? '<div class="banner">You were executed. Stay silent for the rest of the game.</div>' : '';
+    switch (g.phase) {
+      case 'nominate':
+        if (isPres && alive) return deadNote + `<section class="card panel act"><h2>You’re the Presidential Candidate</h2><p>Nominate a Chancellor.</p>${picker(g.eligible, 'nominate', 'Nominate %')}</section>`;
+        return deadNote + wait('Waiting for a nomination', `<b>${N(g.president)}</b> is choosing a Chancellor.`);
+      case 'vote': {
+        const head = `<h2>Vote on this government</h2><div class="gov"><div><span class="eyebrow">President</span><b>${N(g.president)}</b></div><div><span class="eyebrow">Chancellor</span><b>${N(g.chancellor)}</b></div></div>`;
+        const count = `<p class="small muted center">${g.voted.length} of ${g.order.filter((id) => g.alive[id]).length} have voted. Votes are revealed together.</p>`;
+        if (!alive) return deadNote + `<section class="card panel">${head}${count}</section>`;
+        return `<section class="card panel act">${head}<div class="ballots">
+          ${btn('<span>Ja!</span><small>Yes</small>', 'vote', { ja: true }, 'ballot ja ' + (me.vote === true ? 'sel' : ''))}
+          ${btn('<span>Nein!</span><small>No</small>', 'vote', { ja: false }, 'ballot nein ' + (me.vote === false ? 'sel' : ''))}</div>
+          ${count}${me.vote !== null ? '<p class="small center">You can change your vote until the last one comes in.</p>' : ''}</section>`;
+      }
+      case 'pres_legislate':
+        if (isPres && me.hand) return `<section class="card panel act"><h2>Discard one policy</h2><p>The other two go to Chancellor ${N(g.chancellor)}.</p>${policyCards(me.hand, true)}
+          ${btn(ui.sel !== null ? 'Discard this policy' : 'Tap a policy to discard', 'presDiscard', { index: Number(ui.sel) }, 'primary block', { disabled: ui.sel === null })}</section>`;
+        return deadNote + wait('The President is choosing', `<b>${N(g.president)}</b> drew three policies and is discarding one.`);
+      case 'chan_legislate':
+        if (isChan && me.hand) return `<section class="card panel act"><h2>Enact one policy</h2><p>The other will be discarded.</p>${policyCards(me.hand, true)}
+          ${btn(ui.sel !== null ? 'Enact this policy' : 'Tap a policy to enact', 'chanEnact', { index: Number(ui.sel) }, 'primary block', { disabled: ui.sel === null })}
+          ${g.vetoUnlocked && !g.vetoDenied ? btn('Propose a veto (discard both)', 'veto', {}, 'ghost block', { confirm: 'Ask the President to veto both policies?' }) : ''}
+          ${g.vetoDenied ? '<p class="small muted">The President refused the veto.</p>' : ''}</section>`;
+        return deadNote + wait('The Chancellor is choosing', `<b>${N(g.chancellor)}</b> has two policies and will enact one.`);
+      case 'veto':
+        if (isPres) return `<section class="card panel act"><h2>Veto requested</h2><p>Chancellor ${N(g.chancellor)} wants to discard both policies. If you agree, the election tracker moves forward.</p>
+          <div class="row">${btn('Agree to veto', 'vetoReply', { accept: true }, 'primary')}${btn('Refuse', 'vetoReply', { accept: false }, '')}</div></section>`;
+        return deadNote + wait('Veto requested', `Chancellor <b>${N(g.chancellor)}</b> asked to veto. Waiting for President <b>${N(g.president)}</b>.`);
+      case 'power': {
+        const others = g.order.filter((id) => g.alive[id] && id !== g.president);
+        if (!isPres) return deadNote + wait(`Power: ${POWER_SHORT[g.power]}`, `President <b>${N(g.president)}</b>: ${POWER_LONG[g.power]}`);
+        let body = '';
+        if (g.power === 'peek') body = `${policyCards(me.peek || [], false)}<p class="small muted">The top card is on the left. Keep this to yourself, or lie about it.</p>${btn('Done', 'peekDone', {}, 'primary block')}`;
+        if (g.power === 'investigate') body = picker(g.investigable, 'investigate', 'Investigate %');
+        if (g.power === 'special') body = picker(others, 'special', 'Make % the next candidate');
+        if (g.power === 'kill') body = picker(others, 'kill', 'Execute %', 'danger', { confirm: 'Execute %? This can’t be undone.' });
+        return `<section class="card panel act"><div class="eyebrow">Presidential power</div><h2>${POWER_SHORT[g.power]}</h2><p>${POWER_LONG[g.power]}</p>${body}</section>`;
+      }
+    }
+    return '';
+  }
+  function shBoards(g) {
+    const lib = Array.from({ length: 5 }, (_, i) => `<div class="slot ${i < g.lib ? 'on' : ''}">${i < g.lib ? 'L' : i === 4 ? 'Win' : ''}</div>`).join('');
+    const fas = Array.from({ length: 6 }, (_, i) => `<div class="slot ${i < g.fas ? 'on' : ''}">${i < g.fas ? 'F' : i === 5 ? 'Win' : (POWER_SHORT[g.board[i]] || '')}</div>`).join('');
+    const dots = [1, 2, 3].map((i) => `<span class="tdot ${i <= g.tracker ? 'on' : ''}"></span>`).join('');
+    return `<section class="card boards">
+      <div class="trackhead"><h3>Liberal</h3><span>${g.lib}/5</span></div><div class="track lib">${lib}</div>
+      <div class="trackhead"><h3>Fascist</h3><span>${g.fas}/6</span></div><div class="track fas">${fas}</div>
+      <div class="meta"><span>Failed votes ${dots}</span><span>Deck ${g.deckCount} · Discard ${g.discardCount}</span></div>
+      ${g.fas >= 3 && g.phase !== 'over' ? '<p class="warn small">Hitler elected Chancellor now means a Fascist win.</p>' : ''}
+      ${g.vetoUnlocked ? '<p class="small muted">Veto power is unlocked.</p>' : ''}</section>`;
+  }
+  const SH_ROLE = { liberal: 'Liberal', fascist: 'Fascist', hitler: 'Hitler' };
+  function shPlayers(g) {
+    return `<section class="card"><h3>Players in seat order</h3><ul class="plist">${g.order.map((id) => {
+      const p = state.players.find((x) => x.id === id);
+      const b = [];
+      if (id === g.president) b.push('<span class="badge gold">President</span>');
+      if (id === g.chancellor) b.push(`<span class="badge violet">${g.phase === 'vote' ? 'Nominee' : 'Chancellor'}</span>`);
+      if (g.phase === 'nominate' && g.alive[id] && id !== g.president && !g.eligible.includes(id)) b.push('<span class="badge">Term-limited</span>');
+      if (g.phase === 'vote' && g.voted.includes(id)) b.push('<span class="badge">Voted</span>');
+      if (g.roles) b.push(`<span class="badge ${g.roles[id] === 'liberal' ? 'blue' : 'red'}">${SH_ROLE[g.roles[id]]}</span>`);
+      return `<li class="${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span><span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}${g.alive[id] ? '' : ' <span class="muted">· executed</span>'}</span>${b.join('')}</li>`;
+    }).join('')}</ul></section>`;
+  }
+  function shLastVote(g) {
+    const v = g.lastVote; if (!v) return '';
+    return `<section class="card"><h3>Last vote: ${v.passed ? '<span class="okc">passed</span>' : '<span class="badc">failed</span>'} ${v.ja}–${v.nein}</h3>
+      <p class="small muted">President ${N(v.president)} · Chancellor ${N(v.chancellor)}</p>
+      <div class="chips">${Object.entries(v.votes).map(([id, ja]) => `<span class="chip ${ja ? 'ja' : 'nein'}">${N(id)} · ${ja ? 'Ja' : 'Nein'}</span>`).join('')}</div></section>`;
+  }
+  function shRole(g) {
+    const me = g.me;
+    if (!me) return '<section class="card muted">You’re watching this game. You’ll be dealt in next round.</section>';
+    const team = me.team.map((t) => `<b>${N(t.id)}</b>${t.role === 'hitler' ? ' (Hitler)' : ''}`).join(', ');
+    let body;
+    if (me.role === 'liberal') body = 'Enact five Liberal policies, or find and execute Hitler.';
+    else if (me.role === 'fascist') body = `Fascist team: ${team}. Enact six Fascist policies, or get Hitler elected Chancellor after three Fascist policies.`;
+    else body = me.team.length ? `Your Fascist: ${team}. Get yourself elected Chancellor after three Fascist policies.`
+      : 'You don’t know who the Fascists are, but they know you. Act Liberal and get elected Chancellor after three Fascist policies.';
+    const r = { liberal: { title: 'Liberal', cls: 'lib', sub: 'Party: Liberal' }, fascist: { title: 'Fascist', cls: 'fas', sub: 'Party: Fascist' }, hitler: { title: 'Hitler', cls: 'fas', sub: 'Party: Fascist' } }[me.role];
+    return roleCard(r, body, me.notes);
+  }
+  function renderSH() {
+    const g = state.game;
+    const over = g.phase === 'over' ? overBox(g.winner === 'liberal' ? 'Liberals win' : 'Fascists win', g.winner === 'liberal' ? 'lib' : 'fas') : '';
+    return header() + over + shRole(g) + shPanel(g) + shBoards(g) + shPlayers(g) + shLastVote(g) + logBox(g.log) + hostTools();
+  }
+
+  /* ======================= MAFIA ======================= */
+  const MROLE = {
+    mafia: { title: 'Mafia', cls: 'fas' }, doctor: { title: 'Doctor', cls: 'doc' },
+    detective: { title: 'Detective', cls: 'lib' }, villager: { title: 'Villager', cls: 'vil' },
+  };
+  function mafiaRole(g) {
+    const me = g.me;
+    if (!me) return '<section class="card muted">You’re watching this game. You’ll be dealt in next round.</section>';
+    const body = {
+      mafia: (me.team.length ? `Your fellow Mafia: ${me.team.map((id) => `<b>${N(id)}</b>`).join(', ')}. ` : 'You’re the only Mafia member. ') + 'Each night, choose someone to eliminate. Win when you equal or outnumber the town.',
+      doctor: 'Each night, choose one person to protect from the Mafia. You can protect yourself.',
+      detective: 'Each night, investigate one player to learn whether they’re Mafia. Share it carefully.',
+      villager: 'You have no night power. Read people, argue, and vote the Mafia out during the day.',
+    }[me.role];
+    return roleCard(MROLE[me.role], body, me.notes);
+  }
+  function mafiaPanel(g) {
+    const me = g.me, you = state.you, alive = me && g.alive[you];
+    if (g.phase === 'over') return '';
+    let out = me && !alive ? '<div class="banner">You’re out. No talking or hints. Every role is shown in the player list.</div>' : '';
+    const forceBtn = isHost() && g.waiting > 0 ? btn(g.phase === 'night' ? `Skip waiting: start the day now (${g.waiting} not done)` : `End voting now (${g.waiting} not voted)`, 'forceResolve', {}, 'ghost block small',
+      { confirm: g.phase === 'night' ? 'End the night now? Anyone who hasn’t chosen loses their action.' : 'Count the votes now?' }) : '';
+    if (g.phase === 'night') {
+      const prompts = {
+        mafia: ['Choose a victim', 'Eliminate %', 'Your team’s picks so far are below. If you disagree, the most-picked player is chosen (a tie is random).'],
+        doctor: ['Choose someone to protect', 'Protect %', ''],
+        detective: ['Choose someone to investigate', 'Investigate %', ''],
+        villager: ['Who do you suspect?', 'Suspect %', 'This doesn’t affect the game. Everyone taps something at night so no one can tell who has a power.'],
+      };
+      let body = '';
+      if (alive) {
+        const p = prompts[me.role];
+        const picks = me.mafiaPicks && Object.keys(me.mafiaPicks).length
+          ? `<div class="chips">${Object.entries(me.mafiaPicks).map(([m, t]) => `<span class="chip nein">${N(m)} → ${N(t)}</span>`).join('')}</div>` : '';
+        body = `<h2>${p[0]}</h2>${p[2] ? `<p class="small muted">${p[2]}</p>` : ''}${picks}${picker(me.targets, 'night', p[1], me.role === 'mafia' ? 'danger' : 'primary')}
+          ${me.night ? `<p class="small center">Locked in: <b>${N(me.night)}</b>. You can change it until everyone is done.</p>` : ''}`;
+      }
+      return out + `<section class="card panel ${alive ? 'act' : ''}"><div class="eyebrow">Night ${g.round}</div>${body || '<h2>The town sleeps</h2>'}
+        <p class="small muted center">Waiting on ${g.waiting} player${g.waiting === 1 ? '' : 's'}.</p>${forceBtn}</section>`;
+    }
+    // day
+    const ln = g.lastNight;
+    const news = ln && ln.round === g.round
+      ? (ln.killed ? `<b>${N(ln.killed)}</b> was killed in the night${ln.role ? `. They were the <b>${MROLE[ln.role].title}</b>` : ''}.` : 'Everyone survived the night.') : '';
+    const votes = g.dayVotes || {};
+    const tally = {};
+    Object.values(votes).forEach((t) => { tally[t] = (tally[t] || 0) + 1; });
+    let body = '';
+    if (alive) {
+      const opts = g.order.filter((id) => g.alive[id] && id !== you).concat('skip');
+      const items = opts.map((id) => `<button class="pick ${ui.sel === id ? 'sel' : ''}" data-act="sel" data-v="${esc(id)}">${N(id)}${tally[id] ? ` <span class="count">${tally[id]}</span>` : ''}</button>`).join('');
+      const ok = ui.sel && opts.includes(ui.sel);
+      body = `<div class="picks">${items}</div>${btn(ok ? (ui.sel === 'skip' ? 'Vote to skip' : `Vote out ${N(ui.sel)}`) : 'Choose a player', 'dayVote', { target: ui.sel }, 'primary block', { disabled: !ok })}
+        ${votes[you] ? `<p class="small center">Your vote: <b>${N(votes[you])}</b>. You can change it until everyone has voted.</p>` : ''}`;
+    }
+    const cast = Object.keys(votes).length ? `<div class="chips">${Object.entries(votes).map(([v, t]) => `<span class="chip">${N(v)} → ${N(t)}</span>`).join('')}</div>` : '';
+    return out + `<section class="card panel ${alive ? 'act' : ''}"><div class="eyebrow">Day ${g.round}</div><h2>${news || 'Discuss and vote'}</h2>
+      <p class="small muted">Talk it out, then vote. The most votes is eliminated. A tie, or more skips than votes, means nobody leaves.</p>
+      ${body}${cast}<p class="small muted center">Waiting on ${g.waiting} vote${g.waiting === 1 ? '' : 's'}.</p>${forceBtn}</section>`;
+  }
+  function mafiaPlayers(g) {
+    const team = (g.me && g.me.team) || [];
+    return `<section class="card"><h3>Players · ${g.order.filter((id) => g.alive[id]).length} alive</h3><ul class="plist">${g.order.map((id) => {
+      const p = state.players.find((x) => x.id === id);
+      const role = g.roles[id] || (team.includes(id) ? 'mafia' : null);
+      const b = role ? `<span class="badge ${MROLE[role].cls}">${MROLE[role].title}</span>` : '';
+      return `<li class="${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span><span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}${g.alive[id] ? '' : ' <span class="muted">· out</span>'}</span>${b}</li>`;
+    }).join('')}</ul></section>`;
+  }
+  function renderMafia() {
+    const g = state.game;
+    const over = g.phase === 'over' ? overBox(g.winner === 'town' ? 'The Town wins' : 'The Mafia win', g.winner === 'town' ? 'lib' : 'fas') : '';
+    return header() + over + mafiaRole(g) + mafiaPanel(g) + mafiaPlayers(g) + logBox(g.log) + hostTools();
+  }
+
+  /* ======================= CARD TABLES (shared) ======================= */
+  const SUITS = { s: '♠', h: '♥', d: '♦', c: '♣' };
+  function card(c, cls) {
+    if (!c) return `<span class="pc back ${cls || ''}"></span>`;
+    const red = c[1] === 'h' || c[1] === 'd';
+    return `<span class="pc ${red ? 'red' : ''} ${cls || ''}"><b>${c[0] === 'T' ? '10' : c[0]}</b><i>${SUITS[c[1]]}</i></span>`;
+  }
+  const chipsFmt = (n) => Number(n).toLocaleString('en-IN');
+  function standings(g) {
+    return `<section class="card"><h3>Chip count</h3><ul class="plist">${g.board.map((r) => `<li><span class="grow">${N(r.id)}${r.id === state.you ? ' <span class="muted">(you)</span>' : ''}${r.seated ? '' : ' <span class="muted">· left</span>'}</span>
+      <span class="num">${chipsFmt(r.stack)}</span><span class="badge ${r.net > 0 ? 'up' : r.net < 0 ? 'down' : ''}">${r.net > 0 ? '+' : ''}${chipsFmt(r.net)}</span></li>`).join('')}</ul>
+      <p class="small muted">Gain or loss vs. chips bought in${g.settings.rebuy ? ', counting rebuys' : ''}. Play chips only.</p></section>`;
+  }
+  function betweenPanel(g, nextLabel) {
+    const me = g.me;
+    const r = g.lastResult;
+    let res = '';
+    if (r) {
+      const shownIds = Object.keys(r.shown || {});
+      res = `<section class="card result"><div class="eyebrow">Hand ${r.handNo} result</div>
+        <h2>${r.pots.map((p) => `${p.winners.map(N).join(' & ')} ${p.winners.length > 1 ? 'split' : 'wins'} ${chipsFmt(p.amount)}`).join('<br>')}</h2>
+        ${r.byFold ? `<p class="muted small">Everyone else ${g.type === 'poker' ? 'folded' : 'packed'}, so no cards were shown.</p>` : ''}
+        ${r.board && r.board.length ? `<div class="board small-board">${r.board.map((c) => card(c, 'sm')).join('')}</div>` : ''}
+        ${shownIds.map((id) => `<div class="shown ${r.won[id] ? 'won' : ''}"><span class="grow"><b>${N(id)}</b><br><span class="small muted">${esc(r.shown[id].name)}</span></span>${r.shown[id].cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')}
+      </section>`;
+    }
+    const canRebuy = me && g.settings.rebuy && g.stacks[state.you] < g.settings.stack / 2;
+    let actions = '';
+    if (!g.seated) actions = btn('Sit down at the table', 'sitIn', {}, 'primary block big-btn');
+    else {
+      actions = btn(nextLabel, 'deal', {}, 'primary block big-btn') +
+        (canRebuy ? btn(`Rebuy ${chipsFmt(g.settings.stack)} chips`, 'rebuy', {}, 'block') : '') +
+        btn('Leave the table', 'leaveTable', {}, 'ghost block', { confirm: 'Leave the table? You can sit back down later.' });
+    }
+    return res + `<section class="card">${actions}<p class="small muted center">Anyone at the table can deal the next hand.</p></section>`;
+  }
+  function cardHostTools(g) {
+    if (!isHost()) return '';
+    const h = g.hand;
+    const stuck = h && (h.turn || (h.sideshow && h.sideshow.to));
+    return `<div class="tools">${stuck ? btn(`${g.type === 'poker' ? 'Fold' : 'Pack'} for ${N(h.turn || h.sideshow.to)} (if they’re away)`, 'forceFold', {}, 'ghost block', { confirm: 'Fold/pack for the player whose turn it is?' }) : ''}
+      ${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone? Chip counts are lost.' })}</div>`;
+  }
+  function myCards(cards, extra) {
+    const hidden = ui.cardsHidden;
+    return `<section class="card mine" data-act="toggleCards"><div class="eyebrow">Your cards${hidden ? ' (hidden, tap to show)' : ' · tap to hide'}</div>
+      <div class="hand">${cards.map((c) => card(hidden ? null : c, 'lg')).join('')}</div>${hidden ? '' : extra || ''}</section>`;
+  }
+
+  /* ======================= TEXAS HOLD'EM ======================= */
+  function renderPoker() {
+    const g = state.game, h = g.hand, me = g.me, you = state.you;
+    let top = '';
+    if (h) {
+      const slots = [0, 1, 2, 3, 4].map((i) => (h.board[i] ? card(h.board[i], 'md') : '<span class="pc empty md"></span>')).join('');
+      top = `<section class="card felt"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo} · ${h.street}</span><span class="pot">Pot ${chipsFmt(h.pot)}</span></div>
+        <div class="board">${slots}</div></section>`;
+      if (me && me.hole) top += myCards(me.hole, me.best ? `<p class="center best">${esc(me.best)}</p>` : '');
+      top += pokerAction(g);
+    } else top = betweenPanel(g, `Deal hand ${g.handNo + 1}`);
+    return header() + top + pokerSeats(g) + standings(g) + logBox(g.log) + cardHostTools(g);
+  }
+  function pokerAction(g) {
+    const h = g.hand, me = g.me, L = me && me.legal;
+    if (!L) {
+      const note = me && me.inHand ? '' : me ? '<p class="small muted">You’re out of this hand.</p>' : '<p class="small muted">You’re watching. Sit down between hands to play.</p>';
+      return `<section class="card panel"><h2>Waiting for ${N(h.turn)}</h2>${note}</section>`;
+    }
+    if (ui.raiseTo == null) ui.raiseTo = L.minTo;
+    ui.raiseTo = Math.max(L.minTo, Math.min(L.maxTo, ui.raiseTo));
+    const callAll = L.toCall >= g.stacks[state.you];
+    const potRaise = (f) => Math.round(L.currentBet + (L.pot + L.toCall) * f);
+    const presets = [['Min', L.minTo], ['½ pot', potRaise(0.5)], ['Pot', potRaise(1)], ['All in', L.maxTo]]
+      .map(([t, v]) => [t, Math.max(L.minTo, Math.min(L.maxTo, v))]);
+    const step = Math.max(1, Number(g.settings.blinds.split('/')[1]));
+    const word = L.currentBet === 0 ? 'Bet' : 'Raise to';
+    return `<section class="card panel act"><h2>Your move</h2>
+      <p class="small muted">Stack ${chipsFmt(g.stacks[state.you])}${L.toCall ? ` · ${chipsFmt(L.toCall)} to call` : ''}</p>
+      <div class="row">${btn('Fold', 'fold', {}, 'danger', { confirm: L.canCheck ? 'Fold even though you could check for free?' : '' })}
+        ${L.canCheck ? btn('Check', 'check', {}, 'primary') : btn(callAll ? `Call ${chipsFmt(L.toCall)} (all in)` : `Call ${chipsFmt(L.toCall)}`, 'call', {}, 'primary')}</div>
+      ${L.canRaise ? `<div class="raise">
+        <div class="presets">${presets.map(([t, v]) => `<button class="mini ${ui.raiseTo === v ? 'sel' : ''}" data-act="raiseSet" data-v="${v}">${t}</button>`).join('')}</div>
+        <div class="stepper"><button data-act="raiseSet" data-v="${ui.raiseTo - step}" ${ui.raiseTo <= L.minTo ? 'disabled' : ''}>−</button>
+          <span class="amt">${chipsFmt(ui.raiseTo)}</span>
+          <button data-act="raiseSet" data-v="${ui.raiseTo + step}" ${ui.raiseTo >= L.maxTo ? 'disabled' : ''}>+</button></div>
+        ${btn(ui.raiseTo === L.maxTo ? `All in (${chipsFmt(L.maxTo)})` : `${word} ${chipsFmt(ui.raiseTo)}`, ui.raiseTo === L.maxTo ? 'allin' : 'raise', { to: ui.raiseTo }, 'gold-o block')}
+      </div>` : ''}</section>`;
+  }
+  function pokerSeats(g) {
+    const h = g.hand;
+    return `<section class="card"><h3>Table</h3><ul class="plist seats">${g.order.map((id) => {
+      const p = state.players.find((x) => x.id === id);
+      const inHand = h && h.players.includes(id);
+      const b = [];
+      if (h && id === h.dealer) b.push('<span class="badge dealer">D</span>');
+      if (h && id === h.sb) b.push('<span class="badge">SB</span>');
+      if (h && id === h.bb) b.push('<span class="badge">BB</span>');
+      if (h && h.folded[id]) b.push('<span class="badge">Folded</span>');
+      if (h && h.allIn[id]) b.push('<span class="badge red">All in</span>');
+      if (h && !inHand) b.push('<span class="badge">Sitting out</span>');
+      const bet = h && h.bets[id] ? `<span class="bet">${chipsFmt(h.bets[id])}</span>` : '';
+      return `<li class="${h && h.turn === id ? 'turn' : ''} ${h && (h.folded[id] || !inHand) ? 'faded' : ''}"><span class="dot ${p && p.connected ? '' : 'off'}"></span>
+        <span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}<br><span class="small muted">${chipsFmt(g.stacks[id])} chips</span></span>${b.join('')}${bet}</li>`;
+    }).join('')}</ul></section>`;
+  }
+
+  /* ======================= TEEN PATTI ======================= */
+  function renderTP() {
+    const g = state.game, h = g.hand, me = g.me;
+    let top = '';
+    if (h) {
+      top = `<section class="card felt tp"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo}</span><span class="pot">Pot ${chipsFmt(h.pot)}</span></div>
+        <div class="stakes"><div><span class="eyebrow">Blind bet</span><b>${chipsFmt(h.stake)}</b></div><div><span class="eyebrow">Chaal (seen)</span><b>${chipsFmt(h.stake * 2)}</b></div>
+        <div><span class="eyebrow">Pot limit</span><b>${h.potLimit ? chipsFmt(h.potLimit) : 'None'}</b></div></div></section>`;
+      if (me && me.inHand) {
+        if (me.seen) top += myCards(me.cards, `<p class="center best">${esc(me.handName)}</p>`);
+        else top += `<section class="card mine"><div class="eyebrow">Your cards · you’re playing blind</div><div class="hand">${[0, 1, 2].map(() => card(null, 'lg')).join('')}</div>
+          ${me.packed ? '' : btn('See my cards', 'see', {}, 'block', { confirm: 'Look at your cards? From now on you’re “seen” and bets cost double.' })}</section>`;
+        if (me.reveals.length) top += `<section class="card"><div class="eyebrow">Side show (only you can see this)</div>${me.reveals.map((r) => `<div class="shown"><span class="grow"><b>${N(r.who)}</b><br><span class="small muted">${esc(r.name)}</span></span>${r.cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')}</section>`;
+      }
+      top += tpAction(g);
+    } else top = betweenPanel(g, `Deal hand ${g.handNo + 1} (boot ${g.settings.boot})`);
+    return header() + top + tpSeats(g) + standings(g) + logBox(g.log) + cardHostTools(g);
+  }
+  function tpAction(g) {
+    const h = g.hand, me = g.me;
+    if (me && me.sideshowFrom) {
+      return `<section class="card panel act"><h2>${N(me.sideshowFrom)} wants a side show</h2>
+        <p>If you accept, you both see each other’s cards privately and the weaker hand packs. On a tie, ${N(me.sideshowFrom)} packs.</p>
+        <div class="row">${btn('Accept', 'sideshowReply', { accept: true }, 'primary')}${btn('Refuse', 'sideshowReply', { accept: false }, '')}</div></section>`;
+    }
+    const L = me && me.legal;
+    if (!L) {
+      const who = h.sideshow ? `${N(h.sideshow.to)} to answer a side show` : N(h.turn);
+      const note = me && me.inHand && !me.packed ? '' : me ? '<p class="small muted">You’re out of this hand.</p>' : '<p class="small muted">You’re watching. Sit down between hands to play.</p>';
+      return `<section class="card panel"><h2>Waiting for ${who}</h2>${note}</section>`;
+    }
+    const word = L.seen ? 'Chaal' : 'Blind';
+    const allIn = L.bet >= L.stack;
+    return `<section class="card panel act"><h2>Your move</h2><p class="small muted">Stack ${chipsFmt(L.stack)} · you’re ${L.seen ? 'seen' : 'blind'}</p>
+      <div class="row">${btn(allIn ? `${word} ${chipsFmt(L.stack)} (all in)` : `${word} ${chipsFmt(L.bet)}`, 'bet', { raise: false }, 'primary')}
+        ${L.canRaise ? btn(`Raise ${chipsFmt(L.raise)}`, 'bet', { raise: true }, 'gold-o') : ''}</div>
+      ${L.canShow ? btn(`Show (${chipsFmt(Math.min(L.showCost, L.stack))})`, 'show', {}, 'block', { confirm: 'Pay to show? Both hands are revealed and the best wins. You lose a tie.' }) : ''}
+      ${L.sideshowWith && L.stack >= L.sideshowCost ? btn(`Side show with ${N(L.sideshowWith)} (${chipsFmt(L.sideshowCost)})`, 'sideshow', {}, 'block') : ''}
+      ${btn('Pack', 'pack', {}, 'danger block', { confirm: 'Pack (fold) this hand?' })}</section>`;
+  }
+  function tpSeats(g) {
+    const h = g.hand;
+    return `<section class="card"><h3>Table</h3><ul class="plist seats">${g.order.map((id) => {
+      const p = state.players.find((x) => x.id === id);
+      const inHand = h && h.players.includes(id);
+      const b = [];
+      if (h && id === h.dealer) b.push('<span class="badge dealer">D</span>');
+      if (inHand && !h.packed[id]) b.push(h.seen[id] ? '<span class="badge gold">Seen</span>' : '<span class="badge">Blind</span>');
+      if (inHand && h.packed[id]) b.push('<span class="badge">Packed</span>');
+      if (inHand && h.allIn[id]) b.push('<span class="badge red">All in</span>');
+      if (h && !inHand) b.push('<span class="badge">Sitting out</span>');
+      const inPot = inHand ? `<span class="bet">${chipsFmt(h.contrib[id] || 0)}</span>` : '';
+      const turn = h && (h.turn === id || (h.sideshow && h.sideshow.to === id));
+      return `<li class="${turn ? 'turn' : ''} ${h && (!inHand || h.packed[id]) ? 'faded' : ''}"><span class="dot ${p && p.connected ? '' : 'off'}"></span>
+        <span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}<br><span class="small muted">${chipsFmt(g.stacks[id])} chips</span></span>${b.join('')}${inPot}</li>`;
+    }).join('')}</ul>${h ? '<p class="small muted">Numbers on the right show what each player has put in this hand.</p>' : ''}</section>`;
+  }
+
+  /* ======================= render loop ======================= */
+  function phaseKey(g) {
+    if (!g) return 'lobby';
+    const h = g.hand || {};
+    return [g.id, g.phase, g.power, g.president, g.chancellor, g.round, g.vetoDenied, g.handNo, h.turn, h.street, h.currentBet, h.stake].join('|');
+  }
+  function render() {
+    document.body.classList.toggle('night', !!(state && state.game && state.game.type === 'mafia' && state.game.phase === 'night'));
+    if (!session) return renderHome();
+    if (!state) {
+      app.innerHTML = `<div class="waiting"><div class="spinner"></div><h2>Joining room ${esc(session.code)}…</h2>
+        <p class="muted">${esc(net.msg || 'Connecting to the host’s phone.')}</p>${btn('Cancel', 'cancel', {}, 'ghost')}</div>`;
+      return;
+    }
+    const g = state.game;
+    if (g && g.id !== ui.gameId) { ui.gameId = g.id; ui.roleOpen = false; ui.notesSeen = 0; ui.fullLog = false; }
+    if (g && g.me && g.me.notes && g.me.notes.length > ui.notesSeen) {
+      toast('New secret info. Tap your role card to see it.');
+      ui.notesSeen = g.me.notes.length;
+    }
+    const key = phaseKey(g);
+    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; }
+    const myTurn = !!(g && g.hand && g.me && (g.hand.turn === state.you || g.me.sideshowFrom));
+    if (myTurn && !ui.myTurn) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
+    ui.myTurn = myTurn;
+    const y = window.scrollY;
+    app.innerHTML = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP })[g.type]();
+    window.scrollTo(0, y);
+  }
+
+  /* ======================= events ======================= */
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act]');
+    if (!b || b.disabled) return;
+    const d = b.dataset;
+    switch (d.act) {
+      case 'host': return doHost();
+      case 'join': return doJoin();
+      case 'cancel': return goHome('');
+      case 'toggleRole': ui.roleOpen = !ui.roleOpen; return render();
+      case 'toggleLog': ui.fullLog = !ui.fullLog; return render();
+      case 'toggleRules': ui.rules = !ui.rules; return render();
+      case 'sel': ui.sel = d.v; return render();
+      case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
+      case 'raiseSet': ui.raiseTo = Number(d.v); return render();
+      case 'copy':
+        try { await navigator.clipboard.writeText(d.v); toast('Invite link copied'); } catch (er) { toast(d.v); }
+        return;
+    }
+    if (d.confirm && !window.confirm(d.confirm)) return;
+    if (d.act === 'closeRoom') {
+      if (session.role === 'local') { try { await postJson('/api/close', { room: session.code, pid: session.pid }); } catch (er) { return toast(er.message); } }
+      return goHome('You closed the room.');
+    }
+    const payload = d.payload ? JSON.parse(d.payload) : {};
+    b.disabled = true;
+    const err = await act(d.act, payload);
+    if (d.act === 'leave' && !err) return goHome('You left the room.');
+    b.disabled = false;
+  });
+  document.addEventListener('change', (e) => {
+    const el = e.target;
+    if (!el.dataset || !el.dataset.opt) return;
+    act('setOpt', { game: el.dataset.game, key: el.dataset.opt, value: el.type === 'checkbox' ? el.checked : el.value });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || session) return;
+    if (e.target.id === 'code') doJoin();
+  });
+  window.addEventListener('hashchange', () => { if (!session) render(); });
+
+  /* ======================= boot ======================= */
+  (function boot() {
+    const hashCode = (location.hash.slice(1) || '').toUpperCase();
+    if (session && session.role !== 'host' && /^[A-Z]{4}$/.test(hashCode) && hashCode !== session.code) setSession(null);
+    if (session && (session.role === 'local') !== !!LOCAL) setSession(null); // saved session belongs to the other mode
+    if (session && session.role === 'local') { Local.start(session.code, session.name, session.pid); keepAwake(); return; }
+    if (session && typeof Peer === 'undefined') { ui.homeMsg = 'Networking failed to load. Check your internet connection and reload.'; setSession(null); }
+    if (session && session.role === 'host') {
+      const room = store.get('lpg-host-room');
+      if (room && room.code === session.code) { Engine.normalize(room); Host.start(room, false); keepAwake(); return; }
+      setSession(null);
+    }
+    if (session && session.role === 'guest') { Guest.start(session.code, session.name, session.pid); keepAwake(); return; }
+    render();
+  })();
+
+  // test hook
+  window.__lpg = { Host, Guest, Local, get state() { return state; }, get net() { return net; }, act };
+})();

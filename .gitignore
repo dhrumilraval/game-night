@@ -1,0 +1,5 @@
+node_modules/
+.rooms.json
+test/shots/
+test/site/
+*.log
