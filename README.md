@@ -1,6 +1,6 @@
 # Game Night
 
-**Secret Hitler · Mafia · Texas Hold’em · Teen Patti**, played on the phones in the room. One person creates a room and everyone else scans a QR code. There's no app to install.
+**Secret Hitler · Mafia · Texas Hold’em · Teen Patti · Blackjack**, played on the phones in the room. One person creates a room and everyone else scans a QR code. There's no app to install.
 
 It works two ways:
 
@@ -76,8 +76,9 @@ iPhones can join any game, but they can't run the server.
 | **Mafia** | 4+ | Host sets number of Mafia, Doctor, Detective, and role reveal on death. Everyone taps something at night so special roles stay hidden |
 | **Texas Hold’em** | 2–10 | No‑limit, side pots, rebuys. Blinds from 5/10 to 50/100 |
 | **Teen Patti** | 2–10 | Blind/seen, chaal, raise, pack, show, side show, boot and pot limit. Whoever asks for a show or side show loses a tie |
+| **Blackjack** | 1–7 | Everyone plays the dealer at the same time. Hit, stand, double, split (up to 4 hands). Blackjack pays 3:2. The dealer peeks for blackjack. Host sets decks (1–8), minimum bet and soft‑17 rule |
 
-Card games use **play chips only**. Stacks carry over between hands and a chip count tracks who's up. The host can fold for anyone who wanders off mid‑hand, and late arrivals can **Sit down** between hands.
+Card games use **play chips only**. Stacks carry over between hands and a chip count tracks who's up. The host can fold (or, in Blackjack, stand) for anyone who wanders off mid‑hand, and late arrivals can **Sit down** between hands.
 
 ---
 
@@ -87,7 +88,7 @@ Card games use **play chips only**. Stacks carry over between hands and a chip c
 index.html        built single-file app (served by GitHub Pages and by server.js)
 server.js         offline server: zero dependencies, runs the same engine
 src/engine.js     rooms + Secret Hitler + Mafia (pure logic, works in browser and Node)
-src/cards.js      Texas Hold'em + Teen Patti (hand evaluators, betting, side pots)
+src/cards.js      Texas Hold'em, Teen Patti and Blackjack (hand evaluators, betting, side pots, dealer)
 src/app.js        UI and networking (PeerJS online / server-sent events offline)
 src/style.css
 build.js          inlines everything into index.html
@@ -97,7 +98,7 @@ test/             rule fuzz tests and multi-phone browser tests
 ```sh
 npm install           # only for building and testing
 npm run build         # regenerate index.html after editing src/
-npm test              # ~15k random hands and 6k random games
+npm test              # rule fuzzing: ~6k games, ~15k poker/teen patti hands, ~8k blackjack rounds
 npm run test:offline  # 6 headless phones, internet blocked, server restart mid-game
 ```
 

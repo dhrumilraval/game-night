@@ -266,6 +266,23 @@ button.sel.mini { outline: 2px solid var(--gold); }
 
 .pill-ok { display: inline-block; background: #1d4d38; color: #9ff2c6; border-radius: 99px; padding: 6px 14px; font-size: 14px; margin: 4px 0 0; }
 
+/* ---------- blackjack ---------- */
+.opt.wide { grid-column: 1 / -1; }
+.opt.k-bj { border-top-color: #e8e2d4; }
+.felt.bj { background: radial-gradient(120% 140% at 50% 0%, #1d4f7a, #0d2740 70%); border-color: #2f6596; }
+.bjbtns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.bjbtns button { min-height: 54px; font-size: 18px; }
+.bjtotal { font-family: var(--head); font-size: 24px; font-weight: 700; }
+.bjtotal.bad { color: var(--bad); } .bjtotal.good { color: var(--gold); }
+.mine-bj .hand { flex-wrap: wrap; }
+.mine-bj .pc.lg { --w: min(76px, 20vw); }
+.chiprow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 0; }
+.chip-btn {
+  aspect-ratio: 1; border-radius: 50%; padding: 0; font-family: var(--head); font-weight: 700; font-size: 15px;
+  background: radial-gradient(circle, #2b2530 52%, transparent 53%), repeating-conic-gradient(var(--gold) 0 30deg, #8a2b2b 30deg 60deg);
+  border: 0; box-shadow: 0 4px 10px #0007;
+}
+
 </style>
 
 </head>
@@ -3210,7 +3227,7 @@ var CardGames = (function (E) {
   }
   function tableStart(room, type, min, max, s) {
     const n = room.players.length;
-    if (n < min || n > max) fail(`${type === 'poker' ? 'Texas Hold’em' : 'Teen Patti'} needs ${min}–${max} players`);
+    if (n < min || n > max) fail(`${E.GAMES[type].name} needs ${min === max ? min : min + '–' + max} player${max === 1 ? '' : 's'}`);
     const ids = room.players.map((p) => p.id);
     return {
       id: E.helpers.newId(), type, order: ids, phase: 'between', handNo: 0, hand: null, lastResult: null,
@@ -3248,15 +3265,16 @@ var CardGames = (function (E) {
         const who = a.target || pid;
         if (who !== pid && room.hostId !== pid) fail('Only the host can do that');
         if (!g.order.includes(who)) fail('Not at the table');
-        if (g.phase === 'hand' && g.hand.players.includes(who) && !isOut(g, who)) fail('Fold first, or wait until the hand is over');
+        if (g.phase === 'hand' && g.hand.players.includes(who) && !isOut(g, who)) fail(g.type === 'blackjack' ? 'Wait until this round is over' : 'Fold first, or wait until the hand is over');
         g.order = g.order.filter((id) => id !== who);
+        if (g.bets) { delete g.bets[who]; delete g.skips[who]; }
         if (g.dealer === who) g.dealer = g.order[0] || null;
         log(g, `🚪 ${nm(g, who)} left the table with ${g.stacks[who]}.`); return true;
       }
     }
     return false;
   }
-  const isOut = (g, id) => (g.type === 'poker' ? g.hand.folded[id] : g.hand.packed[id]);
+  const isOut = (g, id) => (g.type === 'poker' ? g.hand.folded[id] : g.type === 'teenpatti' ? g.hand.packed[id] : false);
   function tableView(g, pid) {
     return {
       id: g.id, type: g.type, phase: g.phase, order: g.order, names: g.names, alive: g.alive,
@@ -3602,7 +3620,204 @@ var CardGames = (function (E) {
     action: tAction, view: tView,
   });
 
-  return { bestHand, eval5, tpScore, tpName, settlePots, cmp, show };
+  /* ======================= BLACKJACK ======================= */
+  /* Everyone plays their own hands against an automatic dealer at the same time. */
+  const bjCardVal = (c) => (c[0] === 'A' ? 1 : 'TJQK'.includes(c[0]) ? 10 : Number(c[0]));
+  function bjTotal(cards) {
+    let t = 0, aces = 0;
+    for (const c of cards) { t += bjCardVal(c); if (c[0] === 'A') aces++; }
+    const soft = aces > 0 && t + 10 <= 21;
+    return { total: soft ? t + 10 : t, soft };
+  }
+  const isNatural = (cards) => cards.length === 2 && bjTotal(cards).total === 21;
+  function bjShoe(g) {
+    const decks = g.settings.decks;
+    g.shoe = shuffle(Array.from({ length: decks }, () => [...RANKS].flatMap((r) => [...'shdc'].map((x) => r + x))).flat());
+    g.shoeSize = g.shoe.length;
+    log(g, `🔀 Fresh shoe: ${decks} deck${decks > 1 ? 's' : ''} shuffled.`);
+  }
+  const draw = (g) => { if (!g.shoe.length) bjShoe(g); return g.shoe.pop(); };
+  function bjStart(room) {
+    const g = tableStart(room, 'blackjack', 1, 7, room.settings.blackjack);
+    Object.assign(g, { bets: {}, skips: {}, lastBets: {}, shoe: [], shoeSize: 0 });
+    bjShoe(g);
+    log(g, `Blackjack: ${g.settings.stack} chips each, minimum bet ${g.settings.minBet}, dealer ${g.settings.h17 ? 'hits' : 'stands on'} soft 17. Place your bets!`);
+    return g;
+  }
+  const bjMax = (g) => g.settings.minBet * 50;
+  const canBet = (g, id) => g.stacks[id] >= g.settings.minBet;
+  function bjMaybeStart(g) {
+    if (g.phase !== 'between') return;
+    const able = g.order.filter((id) => canBet(g, id));
+    if (Object.keys(g.bets).length && able.every((id) => id in g.bets || g.skips[id])) bjDeal(g);
+  }
+  function bjDeal(g) {
+    const players = g.order.filter((id) => g.bets[id]);
+    if (!players.length) fail('Nobody has placed a bet yet');
+    if (g.shoe.length < g.shoeSize * 0.25) bjShoe(g);
+    g.handNo++;
+    const h = { players, dealer: [], hidden: true, hands: {} };
+    for (const id of players) {
+      const bet = g.bets[id];
+      g.stacks[id] -= bet; g.lastBets[id] = bet;
+      h.hands[id] = [{ cards: [], bet, done: false, doubled: false, split: false }];
+    }
+    for (let k = 0; k < 2; k++) { for (const id of players) h.hands[id][0].cards.push(draw(g)); h.dealer.push(draw(g)); }
+    g.hand = h; g.phase = 'hand'; g.bets = {}; g.skips = {}; g.lastResult = null;
+    log(g, `🃏 Round ${g.handNo}: dealer shows ${show(h.dealer[0])}.`);
+    for (const id of players) { const hd = h.hands[id][0]; if (isNatural(hd.cards)) { hd.done = true; log(g, `✨ ${nm(g, id)} has blackjack!`); } }
+    // dealer peeks with an ace or ten showing
+    if (bjCardVal(h.dealer[0]) >= 10 || h.dealer[0][0] === 'A') {
+      if (isNatural(h.dealer)) { log(g, '😬 Dealer has blackjack.'); return bjSettle(g); }
+    }
+    bjCheckDone(g);
+  }
+  function bjLegal(g, id, i) {
+    const hd = g.hand.hands[id] && g.hand.hands[id][i];
+    if (!hd || hd.done) return null;
+    const two = hd.cards.length === 2;
+    const nHands = g.hand.hands[id].length;
+    return {
+      index: i, canHit: true, canStand: true,
+      canDouble: two && g.stacks[id] >= hd.bet,
+      canSplit: two && bjCardVal(hd.cards[0]) === bjCardVal(hd.cards[1]) && nHands < 4 && g.stacks[id] >= hd.bet && !(hd.split && hd.cards[0][0] === 'A'),
+    };
+  }
+  function bjAction(g, pid, a, room) {
+    if (['bet', 'unbet', 'skip'].includes(a.type)) {
+      if (!g.order.includes(pid)) fail('Sit down first');
+      if (g.phase !== 'between') fail('Wait for the next round');
+      if (a.type === 'bet') {
+        const amt = Math.floor(Number(a.amount));
+        if (!Number.isFinite(amt) || amt < g.settings.minBet) fail(`Minimum bet is ${g.settings.minBet}`);
+        if (amt > bjMax(g)) fail(`Maximum bet is ${bjMax(g)}`);
+        if (amt > g.stacks[pid]) fail('Not enough chips');
+        g.bets[pid] = amt; delete g.skips[pid];
+      } else if (a.type === 'unbet') { delete g.bets[pid]; delete g.skips[pid]; }
+      else { delete g.bets[pid]; g.skips[pid] = true; }
+      return bjMaybeStart(g);
+    }
+    if (a.type === 'forceStand') {
+      if (room.hostId !== pid) fail('Only the host can do that');
+      if (g.phase !== 'hand') fail('No round is being played');
+      for (const id of g.hand.players) for (const hd of g.hand.hands[id]) if (!hd.done) hd.done = true;
+      log(g, '⏭️ The host stood for everyone still deciding.');
+      return bjCheckDone(g);
+    }
+    if (tableAction(g, pid, a, room, bjDeal)) return bjMaybeStart(g);
+    const h = g.hand;
+    if (!h || g.phase !== 'hand') fail('No round is being played');
+    if (!h.players.includes(pid)) fail('You’re not in this round');
+    const hands = h.hands[pid];
+    const i = a.hand == null ? hands.findIndex((x) => !x.done) : Number(a.hand);
+    const L = bjLegal(g, pid, i);
+    if (!L) fail('That hand is finished');
+    const hd = hands[i];
+    const label = hands.length > 1 ? ` (hand ${i + 1})` : '';
+    switch (a.type) {
+      case 'hit': {
+        const c = draw(g); hd.cards.push(c);
+        const t = bjTotal(hd.cards).total;
+        if (t > 21) { hd.done = true; log(g, `${nm(g, pid)}${label} hits ${show(c)} and busts with ${t}.`); }
+        else if (t === 21) hd.done = true;
+        break;
+      }
+      case 'stand': hd.done = true; break;
+      case 'double': {
+        if (!L.canDouble) fail('You can only double on your first two cards, with enough chips');
+        g.stacks[pid] -= hd.bet; hd.bet *= 2; hd.doubled = true;
+        const c = draw(g); hd.cards.push(c); hd.done = true;
+        log(g, `${nm(g, pid)}${label} doubles to ${hd.bet} and draws ${show(c)} (${bjTotal(hd.cards).total}).`);
+        break;
+      }
+      case 'split': {
+        if (!L.canSplit) fail('You can only split two cards of the same value, with enough chips');
+        g.stacks[pid] -= hd.bet;
+        const second = { cards: [hd.cards.pop()], bet: hd.bet, done: false, doubled: false, split: true };
+        hd.split = true;
+        hd.cards.push(draw(g)); second.cards.push(draw(g));
+        hands.splice(i + 1, 0, second);
+        const aces = hd.cards[0][0] === 'A';
+        for (const x of [hd, second]) if (aces || bjTotal(x.cards).total === 21) x.done = true; // split aces get one card each
+        log(g, `✂️ ${nm(g, pid)} splits ${show(second.cards[0])}s.`);
+        break;
+      }
+      default: fail('Unknown action');
+    }
+    bjCheckDone(g);
+  }
+  function bjCheckDone(g) {
+    const h = g.hand;
+    if (h.players.every((id) => h.hands[id].every((x) => x.done))) bjDealerPlay(g);
+  }
+  function bjDealerPlay(g) {
+    const h = g.hand;
+    h.hidden = false;
+    const live = h.players.some((id) => h.hands[id].some((x) => bjTotal(x.cards).total <= 21 && !(isNatural(x.cards) && !x.split)));
+    if (live) {
+      for (;;) {
+        const { total, soft } = bjTotal(h.dealer);
+        if (total > 17 || (total === 17 && !(soft && g.settings.h17))) break;
+        h.dealer.push(draw(g));
+      }
+    }
+    const t = bjTotal(h.dealer).total;
+    log(g, `Dealer reveals ${h.dealer.map(show).join(' ')}: ${t > 21 ? `bust with ${t}` : t}.`);
+    bjSettle(g);
+  }
+  function bjSettle(g) {
+    const h = g.hand;
+    h.hidden = false;
+    const d = bjTotal(h.dealer).total, dNat = isNatural(h.dealer);
+    const res = { handNo: g.handNo, dealer: h.dealer.slice(), dealerTotal: d, dealerNatural: dNat, players: {}, net: {} };
+    for (const id of h.players) {
+      let staked = 0, back = 0;
+      res.players[id] = h.hands[id].map((x) => {
+        const t = bjTotal(x.cards).total, nat = isNatural(x.cards) && !x.split;
+        let pay, out;
+        if (t > 21) { pay = 0; out = 'Bust'; }
+        else if (dNat) { pay = nat ? x.bet : 0; out = nat ? 'Push' : 'Lose'; }
+        else if (nat) { pay = x.bet + Math.floor(x.bet * 1.5); out = 'Blackjack'; }
+        else if (d > 21 || t > d) { pay = x.bet * 2; out = 'Win'; }
+        else if (t === d) { pay = x.bet; out = 'Push'; }
+        else { pay = 0; out = 'Lose'; }
+        staked += x.bet; back += pay;
+        return { cards: x.cards, total: t, bet: x.bet, result: out, payout: pay };
+      });
+      g.stacks[id] += back;
+      res.net[id] = back - staked;
+    }
+    const parts = h.players.map((id) => `${nm(g, id)} ${res.net[id] > 0 ? '+' : ''}${res.net[id]}`);
+    log(g, `💰 Round ${g.handNo}: ${parts.join(', ')}.`);
+    g.lastResult = res; g.hand = null; g.phase = 'between';
+    for (const id of g.order) if (!canBet(g, id)) log(g, `${nm(g, id)} can’t cover the minimum bet${g.settings.rebuy ? ' and can rebuy' : ''}.`);
+  }
+  function bjView(g, pid) {
+    const v = tableView(g, pid), h = g.hand;
+    v.bets = g.bets; v.skips = g.skips; v.maxBet = bjMax(g); v.shoeLeft = g.shoe.length;
+    v.waitingBets = g.phase === 'between' ? g.order.filter((id) => canBet(g, id) && !(id in g.bets) && !g.skips[id]) : [];
+    if (h) {
+      const dealer = h.hidden ? [h.dealer[0], null] : h.dealer;
+      v.hand = {
+        players: h.players, dealer, dealerTotal: h.hidden ? bjTotal([h.dealer[0]]).total : bjTotal(h.dealer).total,
+        hands: Object.fromEntries(h.players.map((id) => [id, h.hands[id].map((x) => ({ ...x, ...bjTotal(x.cards), natural: isNatural(x.cards) && !x.split }))])),
+        deciding: h.players.filter((id) => h.hands[id].some((x) => !x.done)),
+      };
+    }
+    v.me = v.seated ? {
+      lastBet: g.lastBets[pid] || 0, bet: g.bets[pid] || 0, skipped: !!g.skips[pid],
+      legal: h && h.hands[pid] ? h.hands[pid].map((_, i) => bjLegal(g, pid, i)) : null,
+    } : null;
+    return v;
+  }
+  E.register('blackjack', {
+    name: 'Blackjack', min: 1, max: 7,
+    defaults: { stack: 1000, minBet: 10, decks: 6, h17: false, rebuy: true },
+    options: { stack: [500, 1000, 2000, 5000], minBet: [5, 10, 25, 50, 100], decks: [1, 2, 4, 6, 8], h17: [false, true], rebuy: [true, false] },
+    start: bjStart, action: bjAction, view: bjView,
+  });
+
+  return { bestHand, eval5, tpScore, tpName, settlePots, cmp, show, bjTotal };
 })(typeof Engine !== 'undefined' ? Engine : require('./engine.js'));
 if (typeof module !== 'undefined') module.exports = CardGames;
 
@@ -4059,7 +4274,7 @@ if (typeof module !== 'undefined') module.exports = CardGames;
         ${host && p.id !== s.you ? btn('Remove', 'kick', { target: p.id }, 'mini', { confirm: `Remove ${p.name}?` }) : ''}</li>`).join('')}
       </ul>${n < 2 ? '<p class="small muted">Waiting for friends to join…</p>' : ''}</section>
       <section class="card"><h3>Game</h3>
-        <div class="opts">${gameOpt('sh', 'Secret Hitler', '5–10 players', 'k-sh')}${gameOpt('mafia', 'Mafia', '4+ players', 'k-maf')}${gameOpt('poker', 'Texas Hold’em', '2–10 players', 'k-pok')}${gameOpt('teenpatti', 'Teen Patti', '2–10 players', 'k-tp')}</div>
+        <div class="opts">${gameOpt('sh', 'Secret Hitler', '5–10 players', 'k-sh')}${gameOpt('mafia', 'Mafia', '4+ players', 'k-maf')}${gameOpt('poker', 'Texas Hold’em', '2–10 players', 'k-pok')}${gameOpt('teenpatti', 'Teen Patti', '2–10 players', 'k-tp')}${gameOpt('blackjack', 'Blackjack', '1–7 players vs the dealer', 'k-bj wide')}</div>
         ${settingsHtml(s.gameType, host, n)}
         <button class="ghost block" data-act="toggleRules">${ui.rules ? 'Hide rules' : 'How to play'}</button>
         ${ui.rules ? rulesHtml(s.gameType) : ''}
@@ -4077,6 +4292,7 @@ if (typeof module !== 'undefined') module.exports = CardGames;
       mafia: { mafiaCount: ['Mafia players', (v) => (v ? v : `Auto (${auto})`)], doctor: ['Doctor'], detective: ['Detective'], reveal: ['Reveal roles when someone dies'] },
       poker: { stack: ['Starting chips', (v) => v], blinds: ['Blinds', (v) => v], rebuy: ['Allow rebuys'] },
       teenpatti: { stack: ['Starting chips', (v) => v], boot: ['Boot (everyone pays to play a hand)', (v) => v], potLimit: ['Pot limit', (v) => (v ? `${v * st.boot} (${v}× boot)` : 'No limit')], rebuy: ['Allow rebuys'] },
+      blackjack: { stack: ['Starting chips', (v) => v], minBet: ['Minimum bet', (v) => `${v} (max ${v * 50})`], decks: ['Decks in the shoe', (v) => v], h17: ['Dealer hits soft 17'], rebuy: ['Allow rebuys'] },
     }[type];
     if (!LBL) return '';
     const keys = Object.keys(LBL);
@@ -4125,7 +4341,14 @@ if (typeof module !== 'undefined') module.exports = CardGames;
       'Hands from best to worst: trail (three of a kind), pure sequence, sequence, color, pair, high card. A-K-Q is the top sequence, then A-2-3.',
       'Chips are for fun only. If the pot reaches the pot limit, everyone left shows their cards.',
     ];
-    return `<ol class="rules">${({ sh, mafia, poker, teenpatti: teen })[type].map((r) => `<li>${r}</li>`).join('')}</ol>`;
+    const blackjack = [
+      'Everyone plays against the dealer, not each other, and all at the same time. Place a bet, then get two cards. The dealer shows one card.',
+      'Get closer to 21 than the dealer without going over. Number cards count as their number, face cards as 10, and an ace as 1 or 11.',
+      'Hit to take a card, stand to stop, double to double your bet for exactly one more card, or split a pair into two hands for another bet.',
+      'Blackjack (an ace and a 10-value card) pays 3 to 2. Other wins pay 1 to 1 and ties get your bet back. The dealer must draw to 17.',
+      'Split aces get one card each. A 21 after a split counts as 21, not blackjack. Chips are for fun only.',
+    ];
+    return `<ol class="rules">${({ sh, mafia, poker, teenpatti: teen, blackjack })[type].map((r) => `<li>${r}</li>`).join('')}</ol>`;
   }
 
   /* ======================= SECRET HITLER ======================= */
@@ -4473,6 +4696,77 @@ if (typeof module !== 'undefined') module.exports = CardGames;
     }).join('')}</ul>${h ? '<p class="small muted">Numbers on the right show what each player has put in this hand.</p>' : ''}</section>`;
   }
 
+  /* ======================= BLACKJACK ======================= */
+  const totalLabel = (x) => (x.total > 21 ? `Bust ${x.total}` : x.natural ? 'Blackjack' : `${x.soft && x.total < 21 ? 'Soft ' : ''}${x.total}`);
+  function renderBJ() {
+    const g = state.game, h = g.hand, me = g.me, you = state.you;
+    let top;
+    if (h) {
+      top = `<section class="card felt bj"><div class="feltrow"><span class="eyebrow">Round ${g.handNo} · Dealer</span><span class="pot">${h.dealer[1] ? h.dealerTotal : `Shows ${h.dealerTotal}`}</span></div>
+        <div class="board">${h.dealer.map((c) => card(c, 'md')).join('')}</div></section>`;
+      if (me && h.hands[you]) {
+        top += h.hands[you].map((x, i) => {
+          const L = me.legal[i];
+          const many = h.hands[you].length > 1;
+          const ctrls = L ? `<div class="bjbtns">${btn('Hit', 'hit', { hand: i }, 'primary')}${btn('Stand', 'stand', { hand: i }, '')}
+            ${L.canDouble ? btn(`Double (+${chipsFmt(x.bet)})`, 'double', { hand: i }, 'gold-o') : ''}${L.canSplit ? btn(`Split (+${chipsFmt(x.bet)})`, 'split', { hand: i }, 'gold-o') : ''}</div>` : '';
+          return `<section class="card ${L ? 'panel act' : ''} mine-bj"><div class="feltrow"><span class="eyebrow">${many ? `Your hand ${i + 1}` : 'Your hand'} · bet ${chipsFmt(x.bet)}${x.doubled ? ' (doubled)' : ''}</span>
+            <span class="bjtotal ${x.total > 21 ? 'bad' : x.natural ? 'good' : ''}">${totalLabel(x)}</span></div>
+            <div class="hand">${x.cards.map((c) => card(c, 'lg')).join('')}</div>${ctrls}${!L && x.total <= 21 ? '<p class="small muted center">Standing. Waiting for the dealer.</p>' : ''}</section>`;
+        }).join('');
+      } else top += `<section class="card panel"><p class="muted">${me ? 'You sat this round out.' : 'You’re watching. Sit down between rounds to play.'}</p></section>`;
+      if (h.deciding.length) top += `<p class="small muted center">Still deciding: ${h.deciding.map(N).join(', ')}</p>`;
+      top += bjOthers(g);
+    } else top = bjResult(g) + bjBetting(g);
+    const tools = isHost() ? `<div class="tools">${h && h.deciding.length ? btn(`Stand for everyone still deciding (${h.deciding.length})`, 'forceStand', {}, 'ghost block', { confirm: 'Stand all unfinished hands now?' }) : ''}
+      ${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone? Chip counts are lost.' })}</div>` : '';
+    return header() + top + standings(g) + logBox(g.log) + tools;
+  }
+  function bjOthers(g) {
+    const others = g.hand.players.filter((id) => id !== state.you);
+    if (!others.length) return '';
+    return `<section class="card"><h3>Other players</h3>${others.map((id) => g.hand.hands[id].map((x, i) => `<div class="shown">
+      <span class="grow"><b>${N(id)}</b>${g.hand.hands[id].length > 1 ? ` <span class="muted">hand ${i + 1}</span>` : ''}<br><span class="small muted">bet ${chipsFmt(x.bet)} · ${totalLabel(x)}${x.done ? '' : ' · deciding'}</span></span>
+      ${x.cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')).join('')}</section>`;
+  }
+  function bjResult(g) {
+    const r = g.lastResult; if (!r) return '';
+    const mine = r.net[state.you];
+    return `<section class="card result"><div class="eyebrow">Round ${r.handNo} result</div>
+      <h2>${mine == null ? 'Round over' : mine > 0 ? `You won ${chipsFmt(mine)}` : mine < 0 ? `You lost ${chipsFmt(-mine)}` : 'You broke even'}</h2>
+      <div class="shown"><span class="grow"><b>Dealer</b><br><span class="small muted">${r.dealerNatural ? 'Blackjack' : r.dealerTotal > 21 ? `Bust ${r.dealerTotal}` : r.dealerTotal}</span></span>${r.dealer.map((c) => card(c, 'sm')).join('')}</div>
+      ${Object.entries(r.players).map(([id, hs]) => hs.map((x, i) => `<div class="shown ${x.payout > x.bet ? 'won' : ''}"><span class="grow"><b>${N(id)}</b>${hs.length > 1 ? ` <span class="muted">hand ${i + 1}</span>` : ''}<br>
+        <span class="small muted">${x.result} · ${x.payout > x.bet ? '+' + chipsFmt(x.payout - x.bet) : x.payout === x.bet ? '±0' : '−' + chipsFmt(x.bet)}</span></span>${x.cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')).join('')}</section>`;
+  }
+  function bjBetting(g) {
+    const me = g.me, min = g.settings.minBet;
+    const placed = Object.keys(g.bets);
+    const status = `<p class="small muted center">${placed.length ? `Bets in: ${placed.map((id) => `${N(id)} ${chipsFmt(g.bets[id])}`).join(', ')}. ` : ''}${g.waitingBets.length ? `Waiting for ${g.waitingBets.map(N).join(', ')}.` : ''}</p>`;
+    const dealNow = placed.length && g.waitingBets.length && g.seated ? btn('Deal now (skip anyone who hasn’t bet)', 'deal', {}, 'ghost block') : '';
+    if (!g.seated) return `<section class="card">${btn('Sit down at the table', 'sitIn', {}, 'primary block big-btn')}${status}</section>`;
+    const stack = g.stacks[state.you];
+    const canRebuy = g.settings.rebuy && stack < g.settings.stack / 2;
+    if (stack < min) {
+      return `<section class="card panel"><h2>Out of chips</h2><p class="muted">You need at least ${min} to bet.</p>
+        ${canRebuy ? btn(`Rebuy ${chipsFmt(g.settings.stack)} chips`, 'rebuy', {}, 'primary block') : ''}${status}${dealNow}</section>`;
+    }
+    if (me.bet || me.skipped) {
+      return `<section class="card panel"><h2>${me.bet ? `Your bet: ${chipsFmt(me.bet)}` : 'Sitting out this round'}</h2>${status}
+        ${btn(me.bet ? 'Change bet' : 'Join this round', 'unbet', {}, 'block')}${dealNow}</section>`;
+    }
+    const max = Math.min(stack, g.maxBet);
+    if (ui.bet == null) ui.bet = Math.min(max, Math.max(min, me.lastBet || min));
+    ui.bet = Math.max(0, Math.min(max, ui.bet));
+    const chips = [min, min * 5, min * 10, min * 25].filter((v) => v <= max);
+    return `<section class="card panel act"><h2>Place your bet</h2><p class="small muted">Stack ${chipsFmt(stack)} · min ${chipsFmt(min)} · max ${chipsFmt(max)}</p>
+      <div class="chiprow">${chips.map((v) => `<button class="chip-btn" data-act="betAdd" data-v="${v}">+${chipsFmt(v)}</button>`).join('')}</div>
+      <div class="stepper"><button data-act="betSet" data-v="${min}">Min</button><span class="amt">${chipsFmt(ui.bet)}</span><button data-act="betSet" data-v="${max}">Max</button></div>
+      ${btn(ui.bet >= min ? `Bet ${chipsFmt(ui.bet)}` : `Minimum is ${chipsFmt(min)}`, 'bet', { amount: ui.bet }, 'primary block big-btn', { disabled: ui.bet < min })}
+      <div class="row"><button class="ghost" data-act="betSet" data-v="0">Clear</button>${btn('Sit out this round', 'skip', {}, 'ghost')}</div>
+      ${canRebuy ? btn(`Rebuy ${chipsFmt(g.settings.stack)} chips`, 'rebuy', {}, 'block') : ''}
+      ${status}${dealNow}${btn('Leave the table', 'leaveTable', {}, 'ghost block', { confirm: 'Leave the table? You can sit back down later.' })}</section>`;
+  }
+
   /* ======================= render loop ======================= */
   function phaseKey(g) {
     if (!g) return 'lobby';
@@ -4494,12 +4788,12 @@ if (typeof module !== 'undefined') module.exports = CardGames;
       ui.notesSeen = g.me.notes.length;
     }
     const key = phaseKey(g);
-    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; }
-    const myTurn = !!(g && g.hand && g.me && (g.hand.turn === state.you || g.me.sideshowFrom));
+    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; ui.bet = null; }
+    const myTurn = !!(g && g.hand && g.me && (g.hand.turn === state.you || g.me.sideshowFrom || (g.type === 'blackjack' && g.me.legal && g.me.legal.some(Boolean))));
     if (myTurn && !ui.myTurn) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
     ui.myTurn = myTurn;
     const y = window.scrollY;
-    app.innerHTML = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP })[g.type]();
+    app.innerHTML = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP, blackjack: renderBJ })[g.type]();
     window.scrollTo(0, y);
   }
 
@@ -4518,6 +4812,8 @@ if (typeof module !== 'undefined') module.exports = CardGames;
       case 'sel': ui.sel = d.v; return render();
       case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
       case 'raiseSet': ui.raiseTo = Number(d.v); return render();
+      case 'betAdd': ui.bet = (ui.bet || 0) + Number(d.v); return render();
+      case 'betSet': ui.bet = Number(d.v); return render();
       case 'copy':
         try { await navigator.clipboard.writeText(d.v); toast('Invite link copied'); } catch (er) { toast(d.v); }
         return;

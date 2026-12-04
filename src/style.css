@@ -255,3 +255,20 @@ button.sel.mini { outline: 2px solid var(--gold); }
 .shown.won b { color: var(--gold); }
 
 .pill-ok { display: inline-block; background: #1d4d38; color: #9ff2c6; border-radius: 99px; padding: 6px 14px; font-size: 14px; margin: 4px 0 0; }
+
+/* ---------- blackjack ---------- */
+.opt.wide { grid-column: 1 / -1; }
+.opt.k-bj { border-top-color: #e8e2d4; }
+.felt.bj { background: radial-gradient(120% 140% at 50% 0%, #1d4f7a, #0d2740 70%); border-color: #2f6596; }
+.bjbtns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+.bjbtns button { min-height: 54px; font-size: 18px; }
+.bjtotal { font-family: var(--head); font-size: 24px; font-weight: 700; }
+.bjtotal.bad { color: var(--bad); } .bjtotal.good { color: var(--gold); }
+.mine-bj .hand { flex-wrap: wrap; }
+.mine-bj .pc.lg { --w: min(76px, 20vw); }
+.chiprow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 10px 0; }
+.chip-btn {
+  aspect-ratio: 1; border-radius: 50%; padding: 0; font-family: var(--head); font-weight: 700; font-size: 15px;
+  background: radial-gradient(circle, #2b2530 52%, transparent 53%), repeating-conic-gradient(var(--gold) 0 30deg, #8a2b2b 30deg 60deg);
+  border: 0; box-shadow: 0 4px 10px #0007;
+}
