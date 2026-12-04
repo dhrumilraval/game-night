@@ -54,14 +54,13 @@ button.big-btn { font-size: 19px; min-height: 58px; }
 /* home */
 .hero { padding: 18px 0 4px; }
 .lede { color: var(--muted); font-size: 17px; }
-.cards-art { display: flex; gap: 0; height: 110px; margin: 6px 0 4px; }
-.cards-art .c {
-  width: 78px; height: 106px; border-radius: 10px; display: flex; align-items: center; justify-content: center;
-  font-family: var(--head); font-size: 44px; font-weight: 700; box-shadow: 0 8px 20px #0008, inset 0 0 0 3px #fff3;
+.fan { position: relative; width: 210px; height: 120px; margin: 0 0 18px; }
+.fan span {
+  position: absolute; left: 50%; bottom: 0; width: 64px; height: 90px; margin-left: -32px; border-radius: 9px;
+  background: repeating-linear-gradient(45deg, #9b2c2c 0 6px, #7a1f22 6px 12px);
+  box-shadow: 0 6px 16px #0008, inset 0 0 0 3px #f4eee4;
+  transform-origin: 50% 150%; transform: rotate(calc(var(--i) * 13deg));
 }
-.cards-art .lib { background: linear-gradient(160deg, #4b8fe8, var(--lib-d)); transform: rotate(-8deg); }
-.cards-art .fas { background: linear-gradient(160deg, #eb5a45, var(--fas-d)); transform: rotate(3deg) translate(-14px, 4px); }
-.cards-art .maf { background: linear-gradient(160deg, #2c3a66, #0a0f1f); transform: rotate(12deg) translate(-26px, 8px); color: var(--gold); }
 .foot { font-size: 13px; color: var(--muted); text-align: center; margin-top: 24px; }
 
 /* header */

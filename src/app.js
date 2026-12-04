@@ -359,9 +359,9 @@
     const name = store.get('lpg-name') || '';
     app.innerHTML = `
       <div class="hero">
-        <div class="cards-art" aria-hidden="true"><span class="c lib">L</span><span class="c fas">F</span><span class="c maf">M</span></div>
+        <div class="fan" aria-hidden="true">${[-2, -1, 0, 1, 2].map((i) => `<span style="--i:${i}"></span>`).join('')}</div>
         <h1>Party games for the phones in the room</h1>
-        <p class="lede">Secret Hitler, Mafia, Texas Hold’em and Teen Patti. One person makes a room and everyone else joins. No app to install.</p>
+        <p class="lede">Bluffing, deduction and card games for everyone in the room. One person makes a room and everyone else joins. No app to install.</p>
         ${LOCAL ? '<p class="pill-ok">Offline mode: playing over this Wi-Fi or hotspot, no internet needed.</p>' : ''}
       </div>
       ${ui.homeMsg ? `<div class="banner">${esc(ui.homeMsg)}</div>` : ''}
