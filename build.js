@@ -55,7 +55,9 @@ ${safe(read('src/app.js'))}
 }
 (async () => {
 jsqr = safe((await require('terser').minify(read('node_modules/jsqr/dist/jsQR.js'), { compress: true, mangle: true })).code);
-fs.writeFileSync('index.html', build()); // served by GitHub Pages and by server.js
+// stamp each build with a version id so an open app can tell when a newer one has been saved offline
+const stamp = (html) => html.replace('<head>', `<head>\n<meta name="gn-build" content="${require('crypto').createHash('sha256').update(html).digest('hex').slice(0, 12)}">`);
+fs.writeFileSync('index.html', stamp(build())); // served by GitHub Pages and by server.js
 fs.mkdirSync('test/site', { recursive: true });
 fs.writeFileSync('test/site/index.html', build(`<script>window.LPG_PEER_OPTS={host:location.hostname,port:9000,path:'/peer',secure:false,debug:1,config:{iceServers:[]}};</script>`));
 console.log('built index.html', fs.statSync('index.html').size, 'bytes');

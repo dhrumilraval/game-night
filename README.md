@@ -45,6 +45,7 @@ There's no server and nothing to install except the app itself. The phones conne
 - **A player's phone locks or drops off:** they tap **Reconnect**, the host taps **+ Player** and scans again. They get their seat and cards back.
 - **The host's app reloads:** the game is restored and players reconnect the same way.
 - **Camera won't open?** Each pairing screen has a "use text instead" option. Copy the code and send it to the other phone over Bluetooth, Nearby Share or AirDrop, then paste it in.
+- **Updates:** when a new version is published, the installed app shows “A new version of Game Night is ready” the next time it's opened with internet. Tap **Update now**.
 - **Some hotspots block phones from talking to each other** ("client isolation"). If pairing never connects, try another phone's hotspot.
 
 ---

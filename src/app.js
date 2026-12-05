@@ -544,7 +544,22 @@
   window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (!session) render(); });
   if ('serviceWorker' in navigator && window.isSecureContext && !LOCAL) {
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+    navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.type === 'updated') checkUpdate(); });
+    // compare this page's build stamp with the newest copy saved for offline use
+    const MY_BUILD = (document.querySelector('meta[name=gn-build]') || {}).content;
+    var checkUpdate = async () => {
+      if (ui.updateReady || !MY_BUILD || !window.caches) return;
+      try {
+        const res = await caches.match(new URL('index.html', location.href).href, { ignoreSearch: true });
+        const m = res && (await res.text()).match(/<meta name="gn-build" content="([0-9a-f]+)"/);
+        if (m && m[1] !== MY_BUILD) { ui.updateReady = true; render(); }
+      } catch (e) {}
+    };
+    window.addEventListener('load', () => [1500, 5000, 15000, 40000].forEach((t) => setTimeout(checkUpdate, t)));
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(checkUpdate, 2000); });
   }
+  const updateBanner = () => (ui.updateReady
+    ? `<div class="banner update">A new version of Game Night is ready. ${btn('Update now', 'reloadApp', {}, 'mini')}</div>` : '');
 
   /* ======================= keep screen awake ======================= */
   let wakeLock = null;
@@ -637,6 +652,7 @@
         <p class="lede">Bluffing, deduction and card games for everyone in the room. One person makes a room and everyone else joins. No app to install.</p>
         ${LOCAL ? '<p class="pill-ok">Offline mode: playing over this Wi-Fi or hotspot, no internet needed.</p>' : ''}
       </div>
+      ${updateBanner()}
       ${ui.homeMsg ? `<div class="banner">${esc(ui.homeMsg)}</div>` : ''}
       <section class="card">
         <label for="name">Your name</label>
@@ -744,7 +760,7 @@
           ${btn('Add a player', 'pairAdd', {}, 'primary block big-btn')}</section>`
         : `<section class="card"><p class="small muted">Room <b>${esc(s.code)}</b>, connected directly to the host’s phone. New players pair with the host.</p></section>`)
       : null;
-    return `${header()}
+    return `${header()}${session.role === 'host' || session.role === 'guest' || session.role === 'local' ? updateBanner() : ''}
       ${invite || `<section class="card invite">
         <div class="qr">${qr}</div>
         <div><div class="eyebrow">Room code</div><div class="code">${esc(s.code)}</div>
@@ -1452,6 +1468,7 @@
       case 'sel': ui.sel = d.v; return render();
       case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
       case 'toggleRanks': ui.ranks = !ui.ranks; return render();
+      case 'reloadApp': location.reload(); return;
       case 'raiseSet': ui.raiseTo = Number(d.v); return render();
       case 'lpick': {
         const i = Number(d.v); ui.picks = ui.picks || [];
