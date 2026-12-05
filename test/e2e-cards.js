@@ -80,7 +80,7 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
         // tap real buttons most of the time
         if (r < 0.1) { await tap(ph, '[data-act=fold]'); }
         else if (r < 0.75) { (await tap(ph, '[data-act=check]')) || (await tap(ph, '[data-act=call]')); }
-        else if (L.canRaise) { await tap(ph, '[data-act=raiseSet]:nth-child(2)'); await sleep(80); (await tap(ph, '[data-act=raise]')) || (await tap(ph, '[data-act=allin]')); }
+        else if (L.canRaise) { await tap(ph, '[data-act=raiseToggle]'); await sleep(80); await tap(ph, '[data-act=raiseSet]:nth-child(2)'); await sleep(80); (await tap(ph, '[data-act=raise]')) || (await tap(ph, '[data-act=allin]')); }
         else { (await tap(ph, '[data-act=check]')) || (await tap(ph, '[data-act=call]')); }
         uiTaps++;
         break;

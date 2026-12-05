@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta name="gn-build" content="db2252c2b9a1">
+<meta name="gn-build" content="b7ffe10e3aa0">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#121015">
@@ -394,6 +394,23 @@ li.turn[data-anim] { animation: glow .7s ease-out both; }
 .removebox summary { cursor: pointer; font-weight: 600; }
 .removebox .awaybtns { margin-top: 8px; }
 .removebox .dot { display: inline-block; vertical-align: middle; }
+/* poker action bar pinned to the bottom of the screen */
+.dock { position: fixed; left: 0; right: 0; bottom: 0; z-index: 8; background: var(--panel); border-top: 1px solid var(--line);
+  box-shadow: 0 -10px 28px #0008; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); }
+.dock.mine { border-top: 2px solid var(--gold); }
+.dockin { max-width: 532px; margin: 0 auto; }
+.dockinfo { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; margin-bottom: 8px; }
+.dock .row3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.dock .row3.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dock .row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.dock .row3 button, .dock .row2 button { min-height: 54px; padding: 6px 8px; font-size: 16px; line-height: 1.15; }
+.dock .row3 small { display: block; font-size: 11px; font-weight: 600; opacity: .8; }
+.dock button.on { border-color: var(--gold); background: #f0b43a22; color: var(--gold); font-weight: 700; }
+.dock .raise { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.dockhint { margin: 6px 0 0; font-size: 12px; color: var(--muted); text-align: center; }
+body.has-dock #app { padding-bottom: calc(170px + env(safe-area-inset-bottom)); }
+body.has-dock #toast { top: calc(14px + env(safe-area-inset-top)); bottom: auto; }
+
 
 </style>
 
@@ -5668,31 +5685,49 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
     } else top = betweenPanel(g, `Deal hand ${g.handNo + 1}`);
     return header() + leftNote(g) + top + pokerSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
   }
+  /* Poker actions live in a bar pinned to the bottom of the screen, so they're always in reach. */
   function pokerAction(g) {
     const h = g.hand, me = g.me, L = me && me.legal;
+    dock = pokerDock(g);
+    if (L) return '';
+    if (dock) return '';
+    const note = me && me.inHand ? '' : me ? '<p class="small muted">You’re out of this hand.</p>' : '<p class="small muted">You’re watching. Sit down between hands to play.</p>';
+    return `<section class="card panel"><h2>Waiting for ${N(h.turn)}</h2>${note}</section>`;
+  }
+  function pokerDock(g) {
+    const h = g.hand, me = g.me, L = me && me.legal, you = state.you;
     if (!L) {
-      const note = me && me.inHand ? '' : me ? '<p class="small muted">You’re out of this hand.</p>' : '<p class="small muted">You’re watching. Sit down between hands to play.</p>';
-      return `<section class="card panel"><h2>Waiting for ${N(h.turn)}</h2>${note}</section>`;
+      // in the hand but not our turn: pick an action in advance
+      if (!me || !me.inHand || h.allIn[you] || !h.turn) return '';
+      const pre = ui.pre && ui.pre.hand === g.id + ':' + g.handNo ? ui.pre.kind : null;
+      const owe = Math.max(0, h.currentBet - (h.bets[you] || 0));
+      return `<div class="dockinfo"><span>Waiting for <b>${N(h.turn)}</b></span><span class="muted">${owe ? `${chipsFmt(owe)} to call` : 'Nothing to call yet'}</span></div>
+        <div class="row2">
+          <button class="${pre === 'cf' ? 'on' : ''}" data-act="pre" data-v="cf">${pre === 'cf' ? '✓ ' : ''}Check / Fold</button>
+          <button class="${pre === 'c' ? 'on' : ''}" data-act="pre" data-v="c">${pre === 'c' ? '✓ ' : ''}Auto-check</button>
+        </div>
+        <p class="dockhint">${pre === 'cf' ? 'On your turn: check if it’s free, otherwise fold.' : pre === 'c' ? 'On your turn: check if it’s free. If someone bets, you decide.' : 'Tap one to act as soon as it’s your turn.'}</p>`;
     }
     if (ui.raiseTo == null) ui.raiseTo = L.minTo;
     ui.raiseTo = Math.max(L.minTo, Math.min(L.maxTo, ui.raiseTo));
-    const callAll = L.toCall >= g.stacks[state.you];
+    const callAll = L.toCall >= g.stacks[you];
     const potRaise = (f) => Math.round(L.currentBet + (L.pot + L.toCall) * f);
     const presets = [['Min', L.minTo], ['½ pot', potRaise(0.5)], ['Pot', potRaise(1)], ['All in', L.maxTo]]
       .map(([t, v]) => [t, Math.max(L.minTo, Math.min(L.maxTo, v))]);
     const step = Math.max(1, Number(g.settings.blinds.split('/')[1]));
-    const word = L.currentBet === 0 ? 'Bet' : 'Raise to';
-    return `<section class="card panel act"><h2>Your move</h2>
-      <p class="small muted">Stack ${chipsFmt(g.stacks[state.you])}${L.toCall ? ` · ${chipsFmt(L.toCall)} to call` : ''}</p>
-      <div class="row">${btn('Fold', 'fold', {}, 'danger', { confirm: L.canCheck ? 'Fold even though you could check for free?' : '' })}
-        ${L.canCheck ? btn('Check', 'check', {}, 'primary') : btn(callAll ? `Call ${chipsFmt(L.toCall)} (all in)` : `Call ${chipsFmt(L.toCall)}`, 'call', {}, 'primary')}</div>
-      ${L.canRaise ? `<div class="raise">
+    const word = L.currentBet === 0 ? 'Bet' : 'Raise';
+    const open = ui.raiseOpen && L.canRaise;
+    const raisePanel = open ? `<div class="raise">
         <div class="presets">${presets.map(([t, v]) => `<button class="mini ${ui.raiseTo === v ? 'sel' : ''}" data-act="raiseSet" data-v="${v}">${t}</button>`).join('')}</div>
         <div class="stepper"><button data-act="raiseSet" data-v="${ui.raiseTo - step}" ${ui.raiseTo <= L.minTo ? 'disabled' : ''}>−</button>
           <span class="amt">${chipsFmt(ui.raiseTo)}</span>
           <button data-act="raiseSet" data-v="${ui.raiseTo + step}" ${ui.raiseTo >= L.maxTo ? 'disabled' : ''}>+</button></div>
-        ${btn(ui.raiseTo === L.maxTo ? `All in (${chipsFmt(L.maxTo)})` : `${word} ${chipsFmt(ui.raiseTo)}`, ui.raiseTo === L.maxTo ? 'allin' : 'raise', { to: ui.raiseTo }, 'gold-o block')}
-      </div>` : ''}</section>`;
+        ${btn(ui.raiseTo === L.maxTo ? `All in (${chipsFmt(L.maxTo)})` : `${word === 'Bet' ? 'Bet' : 'Raise to'} ${chipsFmt(ui.raiseTo)}`, ui.raiseTo === L.maxTo ? 'allin' : 'raise', { to: ui.raiseTo }, 'gold-o block')}
+      </div>` : '';
+    return `${raisePanel}<div class="dockinfo"><span><b>Your move</b></span><span class="muted">Stack ${chipsFmt(g.stacks[you])}${L.toCall ? ` · ${chipsFmt(L.toCall)} to call` : ''}</span></div>
+      <div class="row3 ${L.canRaise ? '' : 'two'}">${btn('Fold', 'fold', {}, 'danger', { confirm: L.canCheck ? 'Fold even though you could check for free?' : '' })}
+        ${L.canCheck ? btn('Check', 'check', {}, 'primary') : btn(callAll ? `Call ${chipsFmt(L.toCall)}<small>all in</small>` : `Call ${chipsFmt(L.toCall)}`, 'call', {}, 'primary')}
+        ${L.canRaise ? `<button class="gold-o ${open ? 'on' : ''}" data-act="raiseToggle">${open ? 'Close ▾' : word + ' ▴'}</button>` : ''}</div>`;
   }
   function pokerSeats(g) {
     const h = g.hand;
@@ -5996,7 +6031,9 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
     const h = g.hand || {};
     return [g.id, g.phase, g.power, g.president, g.chancellor, g.round, g.vetoDenied, g.handNo, h.turn, h.street, h.currentBet, h.stake, g.turn].join('|');
   }
+  let dock = '';
   function render() {
+    dock = '';
     document.body.classList.toggle('night', !!(state && state.game && state.game.type === 'mafia' && state.game.phase === 'night'));
     if (!session) return renderHome();
     if (session.role === 'qguest' && session.pid && !(Guest.conn && Guest.conn.open)) {
@@ -6020,10 +6057,11 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
     if (g && g.type === 'poker' && g.hand && ui.cardsHand !== g.id + ':' + g.handNo) { ui.cardsHand = g.id + ':' + g.handNo; ui.cardsHidden = true; }
     if (g && g.type !== 'poker' && ui.cardsHand) { ui.cardsHand = null; ui.cardsHidden = false; }
     const key = phaseKey(g);
-    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; ui.bet = null; ui.picks = []; }
+    if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; ui.bet = null; ui.picks = []; ui.raiseOpen = false; }
     const myTurn = !!(g && g.me && ((g.type === 'liars' && g.turn === state.you && g.phase !== 'over') ||
       (g.hand && (g.hand.turn === state.you || g.me.sideshowFrom || (g.type === 'blackjack' && g.me.legal && g.me.legal.some(Boolean))))));
-    if (myTurn && !ui.myTurn) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
+    const preFires = !!(g && g.type === 'poker' && g.hand && g.hand.turn === state.you && ui.pre && ui.pre.hand === g.id + ':' + g.handNo);
+    if (myTurn && !ui.myTurn && !preFires) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
     ui.myTurn = myTurn;
     const y = window.scrollY;
     let html = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP, blackjack: renderBJ, liars: renderLiars })[g.type]();
@@ -6034,8 +6072,22 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
       .replace(/class="shot/, (m) => `${A('shot:' + rk + ':' + (g && g.shot && g.shot.pulls), 500)} ${m}`)
       .replace('<li class="turn', `<li ${A('turn:' + ui.key, 700)} class="turn`)
       .replace('<div class="rolecard ', `<div ${A('role:' + (g && g.id) + ':' + ui.roleOpen, 360)} class="rolecard `);
-    app.innerHTML = `<div class="screen" ${A('screen:' + (g ? g.id : 'lobby:' + state.code), 260)}>${html}</div>`;
+    app.innerHTML = `<div class="screen" ${A('screen:' + (g ? g.id : 'lobby:' + state.code), 260)}>${html}</div>` +
+      (dock ? `<div class="dock ${g.hand && g.hand.turn === state.you ? 'mine' : ''}"><div class="dockin">${dock}</div></div>` : '');
+    document.body.classList.toggle('has-dock', !!dock);
     window.scrollTo(0, y);
+    autoAct(g);
+  }
+
+  /* Poker pre-actions (Check / Fold, Auto-check): fire once, when the turn comes to us. */
+  function autoAct(g) {
+    if (!g || g.type !== 'poker' || !g.hand || g.hand.turn !== state.you || !ui.pre) return;
+    const L = g.me && g.me.legal;
+    if (!L || ui.pre.hand !== g.id + ':' + g.handNo) { ui.pre = null; return; }
+    const kind = ui.pre.kind; ui.pre = null;
+    if (L.canCheck) { toast('Auto-checked'); setTimeout(() => act('check'), 200); }
+    else if (kind === 'cf') { toast('Auto-folded'); setTimeout(() => act('fold'), 200); }
+    else { toast(`Someone bet, so auto-check is off. ${chipsFmt(L.toCall)} to call.`); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
   }
 
   /* ======================= events ======================= */
@@ -6065,6 +6117,12 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
       case 'hintsOn': store.set('lpg-hints-off', null); return render();
       case 'reloadApp': location.reload(); return;
       case 'raiseSet': ui.raiseTo = Number(d.v); return render();
+      case 'raiseToggle': ui.raiseOpen = !ui.raiseOpen; return render();
+      case 'pre': {
+        const g = state.game, k = g.id + ':' + g.handNo;
+        ui.pre = ui.pre && ui.pre.hand === k && ui.pre.kind === d.v ? null : { hand: k, kind: d.v };
+        return render();
+      }
       case 'lpick': {
         const i = Number(d.v); ui.picks = ui.picks || [];
         if (ui.picks.includes(i)) ui.picks = ui.picks.filter((x) => x !== i);

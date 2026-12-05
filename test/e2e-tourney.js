@@ -77,7 +77,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     for (const ph of phones) {
       const s = await st(ph); const L = s.game.me && s.game.me.legal; if (!L) continue;
       const r = Math.random();
-      if (r < 0.35) (await tap(ph, '[data-act=allin]')) || (await tap(ph, '[data-act=call]')) || (await tap(ph, '[data-act=check]'));
+      if (r < 0.35) { if (await tap(ph, '[data-act=raiseToggle]')) await sleep(80); (await tap(ph, '[data-act=allin]')) || (await tap(ph, '[data-act=call]')) || (await tap(ph, '[data-act=check]')); }
       else if (r < 0.45 && !L.canCheck) await tap(ph, '[data-act=fold]');
       else (await tap(ph, '[data-act=check]')) || (await tap(ph, '[data-act=call]'));
       break;
