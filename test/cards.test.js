@@ -61,7 +61,7 @@ function total(g) { return Object.values(g.buyins).reduce((a, b) => a + b, 0) * 
 let hands = { poker: 0, teenpatti: 0, showdowns: 0, sidepots: 0, sideshows: 0, shows: 0 };
 for (let t = 0; t < 400; t++) {
   const n = 2 + (t % 9);
-  const room = table(n, 'poker', { stack: pick([500, 1000]), blinds: pick(['10/20', '50/100']) });
+  const room = table(n, 'poker', { mode: 'cash', stack: pick([500, 1000]), blinds: pick(['10/20', '50/100']) });
   const g = room.game;
   for (let k = 0; k < 40; k++) {
     if (g.phase === 'between') {
@@ -142,7 +142,7 @@ for (let t = 0; t < 400; t++) {
 }
 // Sitting in, leaving, kick protection
 {
-  const room = table(3, 'poker');
+  const room = table(3, 'poker', { mode: 'cash' });
   const late = E.join(room, { name: 'Late' }, conn);
   assert.throws(() => E.handleAction(room, late, { type: 'call' }), /turn|hand/);
   E.handleAction(room, late, { type: 'sitIn' });
@@ -181,3 +181,63 @@ console.log('All card tests passed', JSON.stringify(hands));
   assert.strictEqual(g.lastResult.won[b], 30, 'side pot to best remaining');
 }
 console.log('Teen Patti pot rules verified');
+
+/* ---------- Hold'em tournament: rising blinds, places, single winner ---------- */
+{
+  let tournaments = 0, maxHands = 0, maxLevel = 0;
+  for (let t = 0; t < 300; t++) {
+    const n = 2 + (t % 8);
+    const room = table(n, 'poker', { levelHands: pick([5, 8, 10]) });
+    const g = room.game;
+    assert.strictEqual(g.settings.mode, 'tournament', 'tournament is the default');
+    assert.throws(() => E.handleAction(room, g.order[0], { type: 'rebuy' }), /No rebuys/);
+    let guard = 0, lastBB = 0;
+    while (g.phase !== 'over') {
+      if (g.phase === 'between') { E.handleAction(room, pick(g.order.filter((id) => g.stacks[id] > 0)), { type: 'deal' }); continue; }
+      const bb = g.blindsNow[1];
+      assert(bb >= lastBB, 'blinds never go down'); lastBB = bb;
+      assert.strictEqual(bb, BLINDS_AT(g), 'blind level follows the schedule');
+      const id = g.hand.turn, L = E.view(room, id, conn).game.me.legal;
+      const r = Math.random();
+      if (r < 0.15 && !L.canCheck) E.handleAction(room, id, { type: 'fold' });
+      else if (r < 0.3) E.handleAction(room, id, { type: 'allin' });
+      else E.handleAction(room, id, { type: L.canCheck ? 'check' : 'call' });
+      assert.strictEqual(Object.values(g.stacks).reduce((a, b) => a + b, 0) + (g.hand ? Object.values(g.hand.contrib).reduce((a, b) => a + b, 0) : 0), n * g.settings.stack, 'no chips created or lost');
+      if (++guard > 20000) throw new Error('tournament too long');
+    }
+    const places = Object.values(g.places).sort((a, b) => a - b);
+    assert.deepStrictEqual(places, [...Array(n).keys()].map((i) => i + 1), 'every player gets a unique place 1..n');
+    assert.strictEqual(g.stacks[g.winner], n * g.settings.stack, 'winner holds every chip');
+    assert.strictEqual(g.places[g.winner], 1);
+    assert.throws(() => E.handleAction(room, g.winner, { type: 'deal' }), /over/);
+    tournaments++; maxHands = Math.max(maxHands, g.handNo); maxLevel = Math.max(maxLevel, g.level);
+  }
+  console.log(`Tournaments: ${tournaments} finished with one winner (longest ${maxHands} hands, highest blind level ${maxLevel + 1})`);
+}
+function BLINDS_AT(g) { const M = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256]; const lv = Math.floor((g.handNo - 1) / g.settings.levelHands); return Number(g.settings.blinds.split('/')[1]) * (M[Math.min(lv, M.length - 1)] * Math.pow(2, Math.max(0, lv - M.length + 1))); }
+
+/* ---------- live side pots while the hand is played ---------- */
+{
+  const room = table(3, 'poker', { mode: 'cash' });
+  const g = room.game, h = g.hand;
+  const [a, b, c] = h.players;
+  // give a a short stack and put everyone all in / calling
+  g.stacks[a] = 100 - h.contrib[a];
+  const order = () => g.hand && g.hand.turn;
+  let guard = 0;
+  while (g.hand && g.hand.street === 'preflop' && guard++ < 10) {
+    const id = order();
+    E.handleAction(room, id, { type: id === a ? 'allin' : (E.view(room, id, conn).game.me.legal.toCall ? 'call' : 'check') });
+  }
+  if (g.hand) {
+    // someone bets more than a has on the flop → main pot + side pot
+    const id = g.hand.turn; E.handleAction(room, id, { type: 'raise', to: 200 });
+    const other = g.hand.turn; E.handleAction(room, other, { type: 'call' });
+    const pots = E.view(room, b, conn).game.hand.pots;
+    assert(pots.length >= 2, 'side pot shown');
+    assert.strictEqual(pots[0].eligible.length, 3, 'main pot: everyone, including the all-in player');
+    assert(!pots[1].eligible.includes(a), 'side pot: not the short all-in player');
+    assert.strictEqual(pots.reduce((x, p) => x + p.amount, 0), E.view(room, b, conn).game.hand.pot, 'pots add up');
+    console.log('Live side pots:', pots.map((p) => `${p.amount} (${p.eligible.length} players)`).join(' + '));
+  }
+}

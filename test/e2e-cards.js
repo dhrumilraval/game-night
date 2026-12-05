@@ -46,6 +46,8 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
   // host changes settings through the real lobby controls
   await host.page.click('[data-act=setGame][data-payload*=poker]');
   await sleep(300);
+  await host.page.select('select[data-opt=mode]', 'cash');   // this test exercises rebuys
+  await sleep(300);
   await host.page.select('select[data-opt=blinds]', '25/50');
   await sleep(300);
   assert.strictEqual((await st(phones[2])).settings.poker.blinds, '25/50', 'guest sees settings change');

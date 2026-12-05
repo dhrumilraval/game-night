@@ -790,12 +790,17 @@
     const auto = Engine.mafiaAuto(n);
     const LBL = {
       mafia: { mafiaCount: ['Mafia players', (v) => (v ? v : `Auto (${auto})`)], doctor: ['Doctor'], detective: ['Detective'], reveal: ['Reveal roles when someone dies'] },
-      poker: { stack: ['Starting chips', (v) => v], blinds: ['Blinds', (v) => v], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'] },
+      poker: {
+        mode: ['Game type', (v) => (v === 'tournament' ? 'Tournament: blinds rise, no rebuys, one winner' : 'Cash game: fixed blinds, rebuys allowed')],
+        stack: ['Starting chips', (v) => v], blinds: [st.mode === 'tournament' ? 'Starting blinds' : 'Blinds', (v) => v],
+        levelHands: ['Blinds go up every', (v) => `${v} hands`], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'],
+      },
       teenpatti: { stack: ['Starting chips', (v) => v], boot: ['Boot (everyone pays to play a hand)', (v) => v], potLimit: ['Pot limit', (v) => (v ? `${v * st.boot} (${v}× boot)` : 'No limit')], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'] },
       blackjack: { stack: ['Starting chips', (v) => v], minBet: ['Minimum bet', (v) => `${v} (max ${v * 50})`], decks: ['Decks in the shoe', (v) => v], h17: ['Dealer hits soft 17'], rebuy: ['Allow rebuys'] },
     }[type];
     if (!LBL) return '';
-    const keys = Object.keys(LBL);
+    const skip = type === 'poker' ? (st.mode === 'tournament' ? ['rebuy'] : ['levelHands']) : [];
+    const keys = Object.keys(LBL).filter((k) => !skip.includes(k));
     if (!host) {
       return `<p class="small muted">${keys.map((k) => {
         const [label, f] = LBL[k];
@@ -831,7 +836,9 @@
       'The two players left of the dealer post the small and big blinds. Betting goes around after each stage: fold, check, call, bet or raise.',
       'Make the best five-card hand from your two cards and the five shared cards. Best hand at showdown takes the pot, or win by making everyone else fold.',
       'Hands from best to worst: straight flush, four of a kind, full house, flush, straight, three of a kind, two pair, pair, high card.',
-      'Chips are for fun only. Your stack carries over from hand to hand. Run out and you can rebuy if the host allows it.',
+      'Tournament (the default): everyone starts with the same chips, the blinds go up every few hands, and there are no rebuys. Lose your chips and you’re out. Last player with chips wins.',
+      'Cash game: fixed blinds, and you can rebuy if you run low. Chips are for fun only.',
+      'Side pots: if someone goes all in for less, they can only win what they matched from each player. Bets above that go into a side pot for the others.',
     ];
     const teen = [
       'Everyone pays the boot and gets three cards face down. You can play blind (without looking) or look at your cards to become “seen”.',
@@ -867,7 +874,7 @@
     kill: 'Execute a player. If it’s Hitler, the Liberals win.',
   };
   function policyCards(hand, selectable) {
-    return `<div class="policies">${hand.map((c, i) => `<button class="policy ${c} ${selectable && ui.sel === String(i) ? 'sel' : ''}" ${selectable ? `data-act="sel" data-v="${i}"` : 'disabled'}><span class="pt">${c === 'L' ? 'Liberal' : 'Fascist'}</span><span class="ps">policy</span></button>`).join('')}</div>`;
+    return `<div class="policies">${hand.map((c, i) => `<button class="policy ${c} ${selectable && ui.sel === String(i) ? 'sel' : ''}" ${A(`pol:${ui.key}:${hand.length}:${i}`, 380, i * 110)} ${selectable ? `data-act="sel" data-v="${i}"` : 'disabled'}><span class="pt">${c === 'L' ? 'Liberal' : 'Fascist'}</span><span class="ps">policy</span></button>`).join('')}</div>`;
   }
   function shPanel(g) {
     const me = g.me, you = state.you;
@@ -917,8 +924,8 @@
     return '';
   }
   function shBoards(g) {
-    const lib = Array.from({ length: 5 }, (_, i) => `<div class="slot ${i < g.lib ? 'on' : ''}">${i < g.lib ? 'L' : i === 4 ? 'Win' : ''}</div>`).join('');
-    const fas = Array.from({ length: 6 }, (_, i) => `<div class="slot ${i < g.fas ? 'on' : ''}">${i < g.fas ? 'F' : i === 5 ? 'Win' : (POWER_SHORT[g.board[i]] || '')}</div>`).join('');
+    const lib = Array.from({ length: 5 }, (_, i) => `<div class="slot ${i < g.lib ? 'on' : ''}" ${i < g.lib ? A(`slotL:${g.id}:${i}`, 500) : ''}>${i < g.lib ? 'L' : i === 4 ? 'Win' : ''}</div>`).join('');
+    const fas = Array.from({ length: 6 }, (_, i) => `<div class="slot ${i < g.fas ? 'on' : ''}" ${i < g.fas ? A(`slotF:${g.id}:${i}`, 500) : ''}>${i < g.fas ? 'F' : i === 5 ? 'Win' : (POWER_SHORT[g.board[i]] || '')}</div>`).join('');
     const dots = [1, 2, 3].map((i) => `<span class="tdot ${i <= g.tracker ? 'on' : ''}"></span>`).join('');
     return `<section class="card boards">
       <div class="trackhead"><h3>Liberal</h3><span>${g.lib}/5</span></div><div class="track lib">${lib}</div>
@@ -1039,19 +1046,46 @@
     return header() + over + mafiaRole(g) + mafiaPanel(g) + mafiaPlayers(g) + logBox(g.log) + hostTools();
   }
 
+  /* ======================= ANIMATIONS =======================
+   * The screen is re-drawn on every update, so an animation is tied to a key: the first time a key
+   * is drawn its animation starts; later redraws continue it from where it is (negative delay) and
+   * then drop it, so nothing replays. Turned off when the phone asks for reduced motion. */
+  const REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const animSeen = new Map();
+  function A(key, dur, delay) {
+    if (REDUCED) return '';
+    dur = dur || 400; delay = delay || 0;
+    const now = performance.now();
+    let t = animSeen.get(key);
+    if (t === undefined) { t = now; animSeen.set(key, t); if (animSeen.size > 800) animSeen.delete(animSeen.keys().next().value); }
+    const el = now - t;
+    if (el > dur + delay) return '';
+    return `data-anim style="animation-delay:${Math.round(delay - el)}ms"`;
+  }
+
   /* ======================= CARD TABLES (shared) ======================= */
   const SUITS = { s: '♠', h: '♥', d: '♦', c: '♣' };
-  function card(c, cls) {
-    if (!c) return `<span class="pc back ${cls || ''}"></span>`;
+  function card(c, cls, key, delay) {
+    const an = key ? A(key, 380, delay) : '';
+    if (!c) return `<span class="pc back ${cls || ''}" ${an}></span>`;
     const red = c[1] === 'h' || c[1] === 'd';
-    return `<span class="pc ${red ? 'red' : ''} ${cls || ''}"><b>${c[0] === 'T' ? '10' : c[0]}</b><i>${SUITS[c[1]]}</i></span>`;
+    return `<span class="pc ${red ? 'red' : ''} ${cls || ''}" ${an}><b>${c[0] === 'T' ? '10' : c[0]}</b><i>${SUITS[c[1]]}</i></span>`;
   }
   const chipsFmt = (n) => Number(n).toLocaleString('en-IN');
+  const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
+  const isTourney = (g) => g.type === 'poker' && g.settings.mode === 'tournament';
   function standings(g) {
+    if (isTourney(g)) {
+      const rows = g.board.slice().sort((a, b) => (g.places[a.id] || 0) - (g.places[b.id] || 0) || b.stack - a.stack);
+      return `<section class="card"><h3>Standings</h3><ul class="plist">${rows.map((r) => `<li class="${g.places[r.id] && g.places[r.id] > 1 ? 'dead' : ''}"><span class="grow">${N(r.id)}${r.id === state.you ? ' <span class="muted">(you)</span>' : ''}</span>
+        ${g.places[r.id] ? `<span class="badge ${g.places[r.id] === 1 ? 'gold' : ''}">${ordinal(g.places[r.id])}</span>` : `<span class="num">${chipsFmt(r.stack)}</span>`}</li>`).join('')}</ul>
+        <p class="small muted">Last player with chips wins. Play chips only.</p></section>`;
+    }
     return `<section class="card"><h3>Chip count</h3><ul class="plist">${g.board.map((r) => `<li><span class="grow">${N(r.id)}${r.id === state.you ? ' <span class="muted">(you)</span>' : ''}${r.seated ? '' : ' <span class="muted">· left</span>'}</span>
       <span class="num">${chipsFmt(r.stack)}</span><span class="badge ${r.net > 0 ? 'up' : r.net < 0 ? 'down' : ''}">${r.net > 0 ? '+' : ''}${chipsFmt(r.net)}</span></li>`).join('')}</ul>
       <p class="small muted">Gain or loss vs. chips bought in${g.settings.rebuy ? ', counting rebuys' : ''}. Play chips only.</p></section>`;
   }
+  const potLabel = (i, n) => (n > 1 ? (i === 0 ? 'the main pot ' : `side pot ${n > 2 ? i : ''} `.replace('  ', ' ')) : '');
   function betweenPanel(g, nextLabel) {
     const me = g.me;
     const r = g.lastResult;
@@ -1059,21 +1093,25 @@
     if (r) {
       const shownIds = Object.keys(r.shown || {});
       res = `<section class="card result"><div class="eyebrow">Hand ${r.handNo} result</div>
-        <h2>${r.pots.map((p) => `${p.winners.map(N).join(' & ')} ${p.winners.length > 1 ? 'split' : 'wins'} ${chipsFmt(p.amount)}`).join('<br>')}</h2>
+        <h2>${r.pots.map((p, i) => `${p.winners.map(N).join(' & ')} ${p.winners.length > 1 ? 'split' : 'wins'} ${potLabel(i, r.pots.length)}${chipsFmt(p.amount)}`).join('<br>')}</h2>
         ${r.byFold ? `<p class="muted small">Everyone else ${g.type === 'poker' ? 'folded' : 'packed'}, so no cards were shown.</p>` : ''}
         ${r.board && r.board.length ? `<div class="board small-board">${r.board.map((c) => card(c, 'sm')).join('')}</div>` : ''}
-        ${shownIds.map((id) => `<div class="shown ${r.won[id] ? 'won' : ''}"><span class="grow"><b>${N(id)}</b><br><span class="small muted">${esc(r.shown[id].name)}</span></span>${r.shown[id].cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')}
+        ${shownIds.map((id) => `<div class="shown ${r.won[id] ? 'won' : ''}"><span class="grow"><b>${N(id)}</b><br><span class="small muted">${esc(r.shown[id].name)}</span></span>${r.shown[id].cards.map((c, i) => card(c, 'sm', `shown:${g.id}:${r.handNo}:${id}:${i}`, 120 + i * 80)).join('')}</div>`).join('')}
       </section>`;
     }
-    const canRebuy = me && g.settings.rebuy && g.stacks[state.you] < g.settings.stack / 2;
+    const canRebuy = me && g.settings.rebuy && !isTourney(g) && g.stacks[state.you] < g.settings.stack / 2;
     let actions = '';
-    if (!g.seated) actions = btn('Sit down at the table', 'sitIn', {}, 'primary block big-btn');
+    const bl = g.blinds;
+    const blindNote = bl && bl.mode === 'tournament' ? `<p class="small center blindnote">Next hand: blinds <b>${chipsFmt(bl.sb)}/${chipsFmt(bl.bb)}</b> (level ${bl.level}). They go up in ${bl.nextIn} hand${bl.nextIn === 1 ? '' : 's'}.</p>` : '';
+    const out = isTourney(g) && g.places[state.you];
+    if (!g.seated) actions = isTourney(g) ? '<p class="muted center">This tournament has started. You can join the next one.</p>' : btn('Sit down at the table', 'sitIn', {}, 'primary block big-btn');
+    else if (out) actions = `<h2 class="center">You finished ${ordinal(g.places[state.you])}</h2><p class="muted center">You can keep watching. Anyone still in deals the next hand.</p>`;
     else {
       actions = btn(nextLabel, 'deal', {}, 'primary block big-btn') +
         (canRebuy ? btn(`Rebuy ${chipsFmt(g.settings.stack)} chips`, 'rebuy', {}, 'block') : '') +
         btn('Leave the table', 'leaveTable', {}, 'ghost block', { confirm: 'Leave the table? You can sit back down later.' });
     }
-    return res + `<section class="card">${actions}<p class="small muted center">Anyone at the table can deal the next hand.</p></section>`;
+    return res + `<section class="card">${blindNote}${actions}${out ? '' : '<p class="small muted center">Anyone at the table can deal the next hand.</p>'}</section>`;
   }
   function cardHostTools(g) {
     if (!isHost()) return '';
@@ -1084,8 +1122,8 @@
   }
   function myCards(cards, extra) {
     const hidden = ui.cardsHidden;
-    return `<section class="card mine" data-act="toggleCards"><div class="eyebrow">Your cards${hidden ? ' (hidden, tap to show)' : ' · tap to hide'}</div>
-      <div class="hand">${cards.map((c) => card(hidden ? null : c, 'lg')).join('')}</div>${hidden ? '' : extra || ''}</section>`;
+    return `<section class="card mine ${hidden ? 'facedown' : ''}" data-act="toggleCards"><div class="eyebrow">Your cards${hidden ? ' · face down' : ' · tap to hide'}</div>
+      <div class="hand">${cards.map((c, i) => card(hidden ? null : c, 'lg', `mine:${state.game.id}:${state.game.handNo || 0}:${i}:${hidden ? 'b' : c}`)).join('')}</div>${hidden ? '<p class="center small peek">Tap to look at your cards</p>' : extra || ''}</section>`;
   }
 
   /* ======================= TEXAS HOLD'EM ======================= */
@@ -1093,13 +1131,19 @@
     const g = state.game, h = g.hand, me = g.me, you = state.you;
     let top = '';
     if (h) {
-      const slots = [0, 1, 2, 3, 4].map((i) => (h.board[i] ? card(h.board[i], 'md') : '<span class="pc empty md"></span>')).join('');
-      top = `<section class="card felt"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo} · ${h.street}</span><span class="pot">Pot ${chipsFmt(h.pot)}</span></div>
-        <div class="board">${slots}</div></section>`;
+      const slots = [0, 1, 2, 3, 4].map((i) => (h.board[i] ? card(h.board[i], 'md', `board:${g.id}:${g.handNo}:${i}`, i < 3 ? i * 90 : 0) : '<span class="pc empty md"></span>')).join('');
+      const bl = g.blinds;
+      const pots = h.pots && h.pots.length > 1
+        ? `<div class="pots">${h.pots.map((p, i) => `<span class="potchip">${i === 0 ? 'Main pot' : `Side pot${h.pots.length > 2 ? ' ' + i : ''}`} <b>${chipsFmt(p.amount)}</b><small>${p.eligible.length === h.players.filter((id) => !h.folded[id]).length ? 'everyone in' : p.eligible.map(N).join(', ')}</small></span>`).join('')}</div>` : '';
+      top = `<section class="card felt"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo} · ${h.street}${bl ? ` · blinds ${chipsFmt(bl.current[0])}/${chipsFmt(bl.current[1])}` : ''}</span><span class="pot" ${A('pot:' + g.handNo + ':' + h.pot, 450)}>Pot ${chipsFmt(h.pot)}</span></div>
+        <div class="board">${slots}</div>${pots}
+        ${bl && bl.mode === 'tournament' ? `<p class="small dim center">Level ${bl.level} · blinds go up ${bl.nextIn ? `after ${bl.nextIn} more hand${bl.nextIn === 1 ? '' : 's'}` : 'next hand'}</p>` : ''}</section>`;
       if (me && me.hole) top += myCards(me.hole, me.best ? `<p class="center best">${esc(me.best)}</p>` : '') + pokerHints(g);
       top += pokerAction(g);
+    } else if (g.phase === 'over') {
+      top = overBox(`${N(g.winner)} wins the tournament`, 'lib') + betweenPanel(g, '').replace(/<section class="card">[\s\S]*$/, '');
     } else top = betweenPanel(g, `Deal hand ${g.handNo + 1}`);
-    return header() + top + pokerSeats(g) + standings(g) + logBox(g.log) + cardHostTools(g);
+    return header() + top + pokerSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
   }
   function pokerAction(g) {
     const h = g.hand, me = g.me, L = me && me.legal;
@@ -1138,7 +1182,8 @@
       if (h && id === h.bb) b.push('<span class="badge">BB</span>');
       if (h && h.folded[id]) b.push('<span class="badge">Folded</span>');
       if (h && h.allIn[id]) b.push('<span class="badge red">All in</span>');
-      if (h && !inHand) b.push('<span class="badge">Sitting out</span>');
+      if (isTourney(g) && g.places[id] && g.places[id] > 1) b.push(`<span class="badge">Out · ${ordinal(g.places[id])}</span>`);
+      else if (h && !inHand) b.push('<span class="badge">Sitting out</span>');
       const bet = h && h.bets[id] ? `<span class="bet">${chipsFmt(h.bets[id])}</span>` : '';
       return `<li class="${h && h.turn === id ? 'turn' : ''} ${h && (h.folded[id] || !inHand) ? 'faded' : ''}"><span class="dot ${p && p.connected ? '' : 'off'}"></span>
         <span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}<br><span class="small muted">${chipsFmt(g.stacks[id])} chips</span></span>${b.join('')}${bet}</li>`;
@@ -1155,7 +1200,7 @@
         <div><span class="eyebrow">Pot limit</span><b>${h.potLimit ? chipsFmt(h.potLimit) : 'None'}</b></div></div></section>`;
       if (me && me.inHand) {
         if (me.seen) top += myCards(me.cards, `<p class="center best">${esc(me.handName)}</p>`) + tpHints(g);
-        else top += `<section class="card mine"><div class="eyebrow">Your cards · you’re playing blind</div><div class="hand">${[0, 1, 2].map(() => card(null, 'lg')).join('')}</div>
+        else top += `<section class="card mine"><div class="eyebrow">Your cards · you’re playing blind</div><div class="hand">${[0, 1, 2].map((_, i) => card(null, 'lg', `tpb:${g.id}:${g.handNo}:${i}`, i * 90)).join('')}</div>
           ${me.packed ? '' : btn('See my cards', 'see', {}, 'block', { confirm: 'Look at your cards? From now on you’re “seen” and bets cost double.' })}
           ${g.settings.hints && !me.packed ? '<p class="small muted">You’re playing blind. See your cards to find out how strong your hand is.</p>' : ''}</section>`;
         if (me.reveals.length) top += `<section class="card"><div class="eyebrow">Side show (only you can see this)</div>${me.reveals.map((r) => `<div class="shown"><span class="grow"><b>${N(r.who)}</b><br><span class="small muted">${esc(r.name)}</span></span>${r.cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')}</section>`;
@@ -1211,7 +1256,7 @@
     let top;
     if (h) {
       top = `<section class="card felt bj"><div class="feltrow"><span class="eyebrow">Round ${g.handNo} · Dealer</span><span class="pot">${h.dealer[1] ? h.dealerTotal : `Shows ${h.dealerTotal}`}</span></div>
-        <div class="board">${h.dealer.map((c) => card(c, 'md')).join('')}</div></section>`;
+        <div class="board">${h.dealer.map((c, i) => card(c, 'md', `bjd:${g.id}:${g.handNo}:${i}:${c || 'b'}`, i < 2 ? 120 + i * 160 : 0)).join('')}</div></section>`;
       if (me && h.hands[you]) {
         top += h.hands[you].map((x, i) => {
           const L = me.legal[i];
@@ -1220,7 +1265,7 @@
             ${L.canDouble ? btn(`Double (+${chipsFmt(x.bet)})`, 'double', { hand: i }, 'gold-o') : ''}${L.canSplit ? btn(`Split (+${chipsFmt(x.bet)})`, 'split', { hand: i }, 'gold-o') : ''}</div>` : '';
           return `<section class="card ${L ? 'panel act' : ''} mine-bj"><div class="feltrow"><span class="eyebrow">${many ? `Your hand ${i + 1}` : 'Your hand'} · bet ${chipsFmt(x.bet)}${x.doubled ? ' (doubled)' : ''}</span>
             <span class="bjtotal ${x.total > 21 ? 'bad' : x.natural ? 'good' : ''}">${totalLabel(x)}</span></div>
-            <div class="hand">${x.cards.map((c) => card(c, 'lg')).join('')}</div>${ctrls}${!L && x.total <= 21 ? '<p class="small muted center">Standing. Waiting for the dealer.</p>' : ''}</section>`;
+            <div class="hand">${x.cards.map((c, ci) => card(c, 'lg', `bjm:${g.id}:${g.handNo}:${i}:${ci}:${c}`, ci < 2 ? ci * 160 : 0)).join('')}</div>${ctrls}${!L && x.total <= 21 ? '<p class="small muted center">Standing. Waiting for the dealer.</p>' : ''}</section>`;
         }).join('');
       } else top += `<section class="card panel"><p class="muted">${me ? 'You sat this round out.' : 'You’re watching. Sit down between rounds to play.'}</p></section>`;
       if (h.deciding.length) top += `<p class="small muted center">Still deciding: ${h.deciding.map(N).join(', ')}</p>`;
@@ -1278,9 +1323,10 @@
   /* ======================= LIAR'S DECK ======================= */
   const LR = { K: ['K', 'King'], Q: ['Q', 'Queen'], A: ['A', 'Ace'], J: ['★', 'Joker'] };
   const LPL = { K: 'Kings', Q: 'Queens', A: 'Aces' };
-  function lcard(r, cls, extra) {
-    if (!r) return `<span class="pc back ${cls || ''}"></span>`;
-    return `<span class="pc lc ${r === 'J' ? 'joker' : ''} ${cls || ''}" ${extra || ''}><b>${LR[r][0]}</b><small>${LR[r][1]}</small></span>`;
+  function lcard(r, cls, extra, key, delay) {
+    const an = key ? A(key, 380, delay) : '';
+    if (!r) return `<span class="pc back ${cls || ''}" ${an}></span>`;
+    return `<span class="pc lc ${r === 'J' ? 'joker' : ''} ${cls || ''}" ${extra || ''} ${an}><b>${LR[r][0]}</b><small>${LR[r][1]}</small></span>`;
   }
   function chambers(pulls, dead) {
     return `<span class="cyl" title="${pulls} of 6 pulled">${[1, 2, 3, 4, 5, 6].map((i) => `<i class="${i <= pulls ? (dead && i === pulls ? 'fired' : 'spent') : ''}"></i>`).join('')}</span>`;
@@ -1289,7 +1335,7 @@
     const g = state.game, me = g.me, you = state.you;
     const over = g.phase === 'over' ? overBox(`${N(g.winner)} wins`, 'fas') : '';
     const tableBanner = g.phase === 'over' ? '' : `<section class="card felt liar"><div class="feltrow"><span class="eyebrow">Round ${g.round} · table card</span>
-      <span class="pot">${LPL[g.table]}</span></div><div class="board">${lcard(g.table, 'md')}${lcard('J', 'md')}</div>
+      <span class="pot">${LPL[g.table]}</span></div><div class="board">${lcard(g.table, 'md', '', `ltab:${g.id}:${g.round}`)}${lcard('J', 'md', '', `ltabj:${g.id}:${g.round}`, 90)}</div>
       <p class="small center dim">Jokers count as ${LPL[g.table]} too.</p></section>`;
     // what just happened
     let news = '';
@@ -1297,7 +1343,7 @@
       const r = g.reveal;
       news = `<section class="card reveal ${r.liar ? 'lie' : 'truth'}"><div class="eyebrow">${N(r.caller)} called ${N(r.by)} a liar</div>
         <h2>${r.liar ? `${N(r.by)} was lying!` : `${N(r.by)} told the truth!`}</h2>
-        <div class="board">${r.cards.map((c) => lcard(c, 'md', c !== r.table && c !== 'J' ? 'data-bad="1"' : '')).join('')}</div>
+        <div class="board">${r.cards.map((c, i) => lcard(c, 'md', c !== r.table && c !== 'J' ? 'data-bad="1"' : '', `lrev:${g.id}:${r.round}:${i}`, i * 140)).join('')}</div>
         <p class="small muted">Table card was ${LPL[r.table]}. ${N(r.loser)} has to pull the trigger.</p>
         ${g.shot && g.shot.round === r.round ? `<div class="shot ${g.shot.dead ? 'dead' : ''}">${g.shot.dead ? `💥 BANG. ${N(g.shot.who)} is out.` : `Click. ${N(g.shot.who)} survives.`}</div>` : ''}</section>`;
     }
@@ -1320,7 +1366,7 @@
           panel = `<section class="card panel act"><h2>Your turn</h2><p class="small">${lastTxt}</p>
             ${me.canCall ? btn(`Liar! (flip ${N(lp.by)}’s cards)`, 'call', {}, 'danger block big-btn', { confirm: `Call ${g.names[lp.by]} a liar? If they told the truth, you pull the trigger.` }) : ''}
             <p class="small muted">${me.canCall ? 'Or tap' : 'Tap'} 1–3 cards to play as ${LPL[g.table]}:</p>
-            <div class="lhand">${me.hand.map((c, i) => `<button class="lpick ${picks.includes(i) ? 'up' : ''}" data-act="lpick" data-v="${i}">${lcard(c, 'lg')}</button>`).join('')}</div>
+            <div class="lhand">${me.hand.map((c, i) => `<button class="lpick ${picks.includes(i) ? 'up' : ''}" data-act="lpick" data-v="${i}">${lcard(c, 'lg', '', `lh:${g.id}:${g.round}:${i}`, i * 60)}</button>`).join('')}</div>
             ${btn(picks.length ? `Play ${picks.length} card${picks.length > 1 ? 's' : ''} as ${LPL[g.table]}` : 'Select cards to play', 'play', { cards: picks }, 'primary block', { disabled: !picks.length })}</section>`;
         }
       } else {
@@ -1328,7 +1374,7 @@
       }
     }
     const myHand = me && g.phase !== 'over' && !(g.turn === you && g.phase === 'play' && !me.mustCall) && g.alive[you]
-      ? `<section class="card mine"><div class="eyebrow">Your hand (${me.hand.length})</div><div class="hand lhand-static">${me.hand.length ? me.hand.map((c) => lcard(c, 'md')).join('') : '<span class="muted">Empty</span>'}</div></section>` : '';
+      ? `<section class="card mine"><div class="eyebrow">Your hand (${me.hand.length})</div><div class="hand lhand-static">${me.hand.length ? me.hand.map((c, i) => lcard(c, 'md', '', `lh:${g.id}:${g.round}:${i}`, i * 60)).join('') : '<span class="muted">Empty</span>'}</div></section>` : '';
     const dead = me && !g.alive[you] && g.phase !== 'over' ? '<div class="banner">You’re out. You can still watch the rest of the game.</div>' : '';
     const players = `<section class="card"><h3>Players</h3><ul class="plist seats">${g.order.map((id) => {
       const p = state.players.find((x) => x.id === id);
@@ -1381,16 +1427,20 @@
     const [hi, lo] = '23456789TJQKA'.indexOf(a[0]) > '23456789TJQKA'.indexOf(b[0]) ? [a, b] : [b, a];
     return `${W[hi[0]]}–${W[lo[0]]} ${a[1] === b[1] ? 'suited' : 'offsuit'}`;
   }
+  const hintsOff = () => store.get('lpg-hints-off') === true;
+  const hintsOffCard = '<section class="card hint-off">' + '<button class="ghost block small" data-act="hintsOn">Show hand helper (how strong is my hand?)</button></section>';
+  const hintsHead = '<div class="hinthead"><span class="eyebrow">How strong is my hand?</span><button class="mini ghost" data-act="hintsOff">Turn off</button></div>';
   function pokerHints(g) {
     const me = g.me, h = g.hand;
     if (!g.settings.hints || !me.inHand || ui.cardsHidden) return '';
+    if (hintsOff()) return hintsOffCard;
     const opp = h.players.filter((id) => !h.folded[id] && id !== state.you).length;
     if (!opp) return '';
     const eq = Strength.get(['p', me.hole.join(), h.board.join(), opp].join('|'), () => CardGames.pokerEquity(me.hole, h.board, opp));
     const draws = CardGames.pokerDraws(me.hole, h.board);
     const sc = h.board.length ? CardGames.score7(me.hole.concat(h.board)) : (me.hole[0][0] === me.hole[1][0] ? [1] : [0]);
     const at = sc[0] === 8 && sc[1] === 14 ? 0 : 9 - sc[0];
-    return `<section class="card hint"><div class="eyebrow">How strong is my hand?</div>
+    return `<section class="card hint">${hintsHead}
       ${!h.board.length ? `<p class="best center">${esc(preflopName(me.hole))}</p>` : ''}
       ${eq === undefined ? '<p class="small muted center">Working out your odds…</p>' : eq === null ? '' : meter(eq, opp)}
       ${draws.map((d) => `<p class="small draw"><b>${d.kind}:</b> ${d.outs} cards still in the deck would complete it.</p>`).join('')}
@@ -1400,12 +1450,13 @@
   function tpHints(g) {
     const me = g.me, h = g.hand;
     if (!g.settings.hints || !me.cards || me.packed || ui.cardsHidden) return '';
+    if (hintsOff()) return hintsOffCard;
     const opp = h.players.filter((id) => !h.packed[id] && id !== state.you).length;
     const key = me.cards.join();
     const pct = Strength.get('tpp|' + key, () => CardGames.tpPercentile(me.cards));
     const eq = opp ? Strength.get(`tpe|${key}|${opp}`, () => CardGames.tpEquity(me.cards, opp)) : null;
     const at = 6 - CardGames.tpScore(me.cards)[0];
-    return `<section class="card hint"><div class="eyebrow">How strong is my hand?</div>
+    return `<section class="card hint">${hintsHead}
       ${pct === undefined ? '' : `<p class="center">Beats <b>${Math.round(pct * 100)}%</b> of all possible hands.</p>`}
       ${eq === undefined ? '<p class="small muted center">Working out your odds…</p>' : eq === null ? '' : meter(eq, opp)}
       ${ranksSheet(TP_RANKS, at)}</section>`;
@@ -1437,6 +1488,8 @@
       toast('New secret info. Tap your role card to see it.');
       ui.notesSeen = g.me.notes.length;
     }
+    if (g && g.type === 'poker' && g.hand && ui.cardsHand !== g.id + ':' + g.handNo) { ui.cardsHand = g.id + ':' + g.handNo; ui.cardsHidden = true; }
+    if (g && g.type !== 'poker' && ui.cardsHand) { ui.cardsHand = null; ui.cardsHidden = false; }
     const key = phaseKey(g);
     if (key !== ui.key) { ui.key = key; ui.sel = null; ui.raiseTo = null; ui.bet = null; ui.picks = []; }
     const myTurn = !!(g && g.me && ((g.type === 'liars' && g.turn === state.you && g.phase !== 'over') ||
@@ -1444,7 +1497,15 @@
     if (myTurn && !ui.myTurn) { toast('Your turn'); try { navigator.vibrate && navigator.vibrate(120); } catch (e) {} }
     ui.myTurn = myTurn;
     const y = window.scrollY;
-    app.innerHTML = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP, blackjack: renderBJ, liars: renderLiars })[g.type]();
+    let html = !g ? lobby() : ({ sh: renderSH, mafia: renderMafia, poker: renderPoker, teenpatti: renderTP, blackjack: renderBJ, liars: renderLiars })[g.type]();
+    // light motion: new action panels slide in, results pop, the active player's row glows
+    const rk = g ? [g.id, g.handNo, g.round, g.phase, g.lastResult && g.lastResult.handNo, g.reveal && g.reveal.round].join(':') : 'lobby';
+    html = html.replace('class="card panel act', `${A('panel:' + ui.key, 320)} class="card panel act`)
+      .replace(/class="card (result|over|reveal)/g, (m, k) => `${A(k + ':' + rk, 420)} ${m}`)
+      .replace(/class="shot/, (m) => `${A('shot:' + rk + ':' + (g && g.shot && g.shot.pulls), 500)} ${m}`)
+      .replace('<li class="turn', `<li ${A('turn:' + ui.key, 700)} class="turn`)
+      .replace('<div class="rolecard ', `<div ${A('role:' + (g && g.id) + ':' + ui.roleOpen, 360)} class="rolecard `);
+    app.innerHTML = `<div class="screen" ${A('screen:' + (g ? g.id : 'lobby:' + state.code), 260)}>${html}</div>`;
     window.scrollTo(0, y);
   }
 
@@ -1468,6 +1529,8 @@
       case 'sel': ui.sel = d.v; return render();
       case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
       case 'toggleRanks': ui.ranks = !ui.ranks; return render();
+      case 'hintsOff': store.set('lpg-hints-off', true); toast('Hand helper off. Turn it back on any time.'); return render();
+      case 'hintsOn': store.set('lpg-hints-off', null); return render();
       case 'reloadApp': location.reload(); return;
       case 'raiseSet': ui.raiseTo = Number(d.v); return render();
       case 'lpick': {

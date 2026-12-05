@@ -47,6 +47,9 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await act(host, 'setGame', { game: 'poker' }); await act(host, 'start');
   const me = phones[1];
   await me.page.emulateCPUThrottling(4); // roughly a mid-range phone
+  await waitFor(async () => (await text(me, '.card.mine')).includes('face down'), 8000, 'cards face down by default');
+  assert.strictEqual(await text(me, '.hint'), '', 'helper hidden while cards are face down');
+  await click(me, '.card.mine');                         // tap to look
   const t0 = Date.now();
   await waitFor(async () => (await text(me, '.hint')).includes('% to win'), 15000, 'preflop meter');
   const preflopMs = Date.now() - t0;
@@ -79,6 +82,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await me.page.screenshot({ path: 'test/shots/61-poker-flop-hint.png', fullPage: true });
     console.log(`Hold’em meter on 4x-slowed CPU: preflop ${preflopMs} ms, flop ${flopMs} ms`);
   }
+  // each player can switch the helper off for themselves (remembered), and back on
+  await click(me, '[data-act=hintsOff]'); await sleep(150);
+  assert(!(await text(me, '.hint')).includes('% to win') && (await text(me, '.hint-off')).includes('Show hand helper'), 'helper off for this player');
+  assert(await phones[2].page.evaluate(() => !localStorage.getItem('lpg-hints-off')), 'other players unaffected');
+  await click(me, '[data-act=hintsOn]'); await sleep(200);
+  await waitFor(async () => (await text(me, '.hint')).includes('% to win'), 5000, 'helper back on');
+  console.log('Per-player helper switch works');
   // hiding cards hides the helper too
   await click(me, '.card.mine'); await sleep(150);
   assert.strictEqual(await text(me, '.hint'), '', 'helper hidden with cards');
@@ -91,7 +101,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   await waitFor(async () => (await st(host)).settings.poker.hints === false, 5000, 'hints off');
   await act(host, 'start');
   await waitFor(async () => (await st(me)).game && (await st(me)).game.hand, 5000, 'dealt');
-  await sleep(800);
+  await sleep(300); await click(me, '.card.mine'); await sleep(800);
   assert.strictEqual(await text(me, '.hint'), '', 'no helper when the host turns it off');
   console.log('Host setting turns the helper off');
 

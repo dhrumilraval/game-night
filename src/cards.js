@@ -148,10 +148,12 @@ var CardGames = (function (E) {
     switch (a.type) {
       case 'deal':
         if (!seated) fail('Sit down first');
+        if (g.phase === 'over') fail('The tournament is over');
         if (g.phase !== 'between') fail('A hand is already being played');
         deal(g); return true;
       case 'rebuy':
         if (!seated) fail('Sit down first');
+        if (g.settings.mode === 'tournament') fail('No rebuys in a tournament');
         if (!g.settings.rebuy) fail('Rebuys are turned off');
         if (g.phase === 'hand' && g.hand.players.includes(pid)) fail('Wait until this hand is over');
         if (g.stacks[pid] >= g.settings.stack / 2) fail('You can rebuy when you’re under half a starting stack');
@@ -159,6 +161,7 @@ var CardGames = (function (E) {
         log(g, `💰 ${nm(g, pid)} rebought for ${g.settings.stack}.`); return true;
       case 'sitIn': {
         if (seated) fail('You’re already at the table');
+        if (g.settings.mode === 'tournament') fail('This tournament has started. You can join the next one.');
         if (g.order.length >= 10) fail('The table is full');
         const p = room.players.find((x) => x.id === pid);
         g.order.push(pid); g.names[pid] = p.name; g.alive[pid] = true;
@@ -184,6 +187,7 @@ var CardGames = (function (E) {
       id: g.id, type: g.type, phase: g.phase, order: g.order, names: g.names, alive: g.alive,
       stacks: g.stacks, buyins: g.buyins, settings: g.settings, dealer: g.dealer, handNo: g.handNo,
       lastResult: g.lastResult, log: g.log, seated: g.order.includes(pid),
+      places: g.places || {}, winner: g.winner || null, winReason: g.winReason || '',
       board: Object.keys(g.stacks).map((id) => ({ id, stack: g.stacks[id], net: g.stacks[id] - g.buyins[id] * g.settings.stack, seated: g.order.includes(id) }))
         .sort((a, b) => b.net - a.net),
     };
@@ -202,13 +206,26 @@ var CardGames = (function (E) {
 
   /* ======================= TEXAS HOLD'EM ======================= */
   const BLINDS = { '5/10': [5, 10], '10/20': [10, 20], '25/50': [25, 50], '50/100': [50, 100] };
+  /* Tournament blinds rise every few hands: x1, x2, x3, x4, x6, x8, x12 … of the starting blinds. */
+  const LEVEL_MULT = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
+  function pBlindsFor(g, handNo) {
+    const sb0 = BLINDS[g.settings.blinds][0];
+    if (g.settings.mode !== 'tournament') return { level: 0, sb: sb0, bb: sb0 * 2, nextIn: null };
+    const N = g.settings.levelHands;
+    const level = Math.floor(Math.max(0, handNo - 1) / N);
+    const m = LEVEL_MULT[Math.min(level, LEVEL_MULT.length - 1)] * Math.pow(2, Math.max(0, level - LEVEL_MULT.length + 1));
+    return { level, sb: sb0 * m, bb: sb0 * m * 2, nextIn: N - ((Math.max(0, handNo - 1)) % N) };
+  }
   function pDeal(g) {
     const ok = (id) => g.stacks[id] > 0;
     const players = g.order.filter(ok);
     if (players.length < 2) fail('Need at least 2 players with chips');
-    const [sbAmt, bbAmt] = BLINDS[g.settings.blinds];
     g.dealer = pickDealer(g, ok);
     g.handNo++;
+    const bl = pBlindsFor(g, g.handNo);
+    const sbAmt = bl.sb, bbAmt = bl.bb;
+    if (bl.level > (g.level || 0)) log(g, `⬆️ Blinds go up to ${sbAmt}/${bbAmt}.`);
+    g.level = bl.level; g.blindsNow = [sbAmt, bbAmt];
     const ring = g.order.filter(ok);
     const sb = players.length === 2 ? g.dealer : nextFrom(ring, g.dealer, () => true);
     const bb = nextFrom(ring, sb, () => true);
@@ -217,6 +234,7 @@ var CardGames = (function (E) {
       players: ring, deck, hole: {}, board: [], street: 'preflop', bets: {}, contrib: {}, folded: {}, allIn: {},
       acted: {}, mayRaise: {}, currentBet: bbAmt, minRaise: bbAmt, bb: bbAmt, sb, bbId: bb, dealer: g.dealer, turn: null,
     };
+    h.startStacks = Object.fromEntries(ring.map((id) => [id, g.stacks[id]]));
     for (const id of ring) { h.bets[id] = 0; h.contrib[id] = 0; h.mayRaise[id] = true; h.hole[id] = [deck.pop(), deck.pop()]; }
     put(h, g, sb, sbAmt); put(h, g, bb, bbAmt);
     g.hand = h; g.phase = 'hand'; g.lastResult = null;
@@ -326,7 +344,46 @@ var CardGames = (function (E) {
       for (const p of pots) log(g, `🏆 ${p.winners.map((w) => nm(g, w)).join(' and ')} win${p.winners.length > 1 ? ' a split' : 's'} ${p.amount} with ${best[p.winners[0]].name}.`);
     }
     g.lastResult = res; g.hand = null; g.phase = 'between';
+    if (g.settings.mode === 'tournament') return pPlaces(g, h);
     for (const id of g.order) if (g.stacks[id] === 0) log(g, `${nm(g, id)} is out of chips${g.settings.rebuy ? ' and can rebuy' : ''}.`);
+  }
+  /* Tournament: busted players get finishing places; last one with chips wins. */
+  function pPlaces(g, h) {
+    g.places = g.places || {};
+    const alive = g.order.filter((id) => g.stacks[id] > 0);
+    // players who bust in the same hand: the one who started the hand with more chips finishes higher
+    const busted = g.order.filter((id) => g.stacks[id] === 0 && !g.places[id]).sort((a, b) => (h.startStacks[a] || 0) - (h.startStacks[b] || 0));
+    busted.forEach((id, i) => {
+      g.places[id] = alive.length + busted.length - i;
+      log(g, `💀 ${nm(g, id)} is out in ${ordinal(g.places[id])} place.`);
+    });
+    if (alive.length === 1) {
+      g.places[alive[0]] = 1; g.winner = alive[0]; g.phase = 'over';
+      g.winReason = `${nm(g, alive[0])} won every chip at the table after ${g.handNo} hands.`;
+      log(g, `🏆 ${nm(g, alive[0])} wins the tournament!`);
+    }
+  }
+  const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
+  /* Live pots while a hand is played: one pot, plus a side pot for every all-in amount. */
+  function potBreakdown(h) {
+    const live = h.players.filter((id) => !h.folded[id]);
+    const total = sum(h.contrib);
+    const levels = [...new Set(live.filter((id) => h.allIn[id]).map((id) => h.contrib[id]))].sort((a, b) => a - b);
+    const pots = [];
+    let prev = 0, counted = 0;
+    for (const L of levels) {
+      let amount = 0;
+      for (const id in h.contrib) amount += Math.max(0, Math.min(h.contrib[id], L) - prev);
+      const eligible = live.filter((id) => h.contrib[id] >= L);
+      if (amount) pots.push({ amount, eligible });
+      counted += amount; prev = L;
+    }
+    const rest = total - counted;
+    const restElig = live.filter((id) => h.contrib[id] > prev);
+    if (rest > 0) { if (restElig.length || !pots.length) pots.push({ amount: rest, eligible: restElig.length ? restElig : live }); else pots[pots.length - 1].amount += rest; }
+    const merged = [];
+    for (const p of pots) { const last = merged[merged.length - 1]; if (last && last.eligible.join() === p.eligible.join()) last.amount += p.amount; else merged.push({ ...p }); }
+    return merged;
   }
   function pView(g, pid) {
     const v = tableView(g, pid), h = g.hand;
@@ -334,8 +391,11 @@ var CardGames = (function (E) {
       v.hand = {
         players: h.players, board: h.board, street: h.street, bets: h.bets, folded: h.folded, allIn: h.allIn,
         pot: sum(h.contrib), currentBet: h.currentBet, turn: h.turn, dealer: h.dealer, sb: h.sb, bb: h.bbId,
+        pots: potBreakdown(h),
       };
     }
+    const bl = pBlindsFor(g, g.phase === 'between' ? g.handNo + 1 : g.handNo);
+    v.blinds = { sb: bl.sb, bb: bl.bb, level: bl.level + 1, nextIn: g.phase === 'between' && bl.nextIn ? bl.nextIn : bl.nextIn && bl.nextIn - 1, mode: g.settings.mode, current: g.blindsNow || [bl.sb, bl.bb] };
     v.me = v.seated ? {
       hole: h && h.hole[pid] ? h.hole[pid] : null,
       inHand: !!(h && h.players.includes(pid) && !h.folded[pid]),
@@ -346,9 +406,16 @@ var CardGames = (function (E) {
   }
   E.register('poker', {
     name: 'Texas Hold’em', min: 2, max: 10,
-    defaults: { stack: 1000, blinds: '10/20', rebuy: true, hints: true },
-    options: { stack: [500, 1000, 2000, 5000], blinds: Object.keys(BLINDS), rebuy: [true, false], hints: [true, false] },
-    start(room) { const g = tableStart(room, 'poker', 2, 10, room.settings.poker); log(g, `Texas Hold’em: ${g.settings.stack} chips each, blinds ${g.settings.blinds}.`); pDeal(g); return g; },
+    defaults: { mode: 'tournament', stack: 1000, blinds: '10/20', levelHands: 8, rebuy: true, hints: true },
+    options: { mode: ['tournament', 'cash'], stack: [500, 1000, 2000, 5000], blinds: Object.keys(BLINDS), levelHands: [5, 8, 10, 15], rebuy: [true, false], hints: [true, false] },
+    start(room) {
+      const g = tableStart(room, 'poker', 2, 10, room.settings.poker);
+      g.places = {}; g.level = 0;
+      log(g, g.settings.mode === 'tournament'
+        ? `Texas Hold’em tournament: ${g.settings.stack} chips each, blinds start at ${g.settings.blinds} and go up every ${g.settings.levelHands} hands. Last one with chips wins.`
+        : `Texas Hold’em cash game: ${g.settings.stack} chips each, blinds ${g.settings.blinds}.`);
+      pDeal(g); return g;
+    },
     action: pAction, view: pView,
   });
 

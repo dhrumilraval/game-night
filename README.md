@@ -99,13 +99,12 @@ iPhones can join any game, but they can't run the server.
 |---|---|---|
 | **Secret Hitler** | 5–10 | Official rules: powers, veto, term limits, three failed votes in a row |
 | **Mafia** | 4+ | Host sets number of Mafia, Doctor, Detective, and role reveal on death. Everyone taps something at night so special roles stay hidden |
-| **Texas Hold’em** | 2–10 | No‑limit, side pots, rebuys. Blinds from 5/10 to 50/100 |
+| **Texas Hold’em** | 2–10 | No‑limit with side pots shown live. **Tournament** (default): blinds rise every 5–15 hands, no rebuys, players finish in places, one winner. **Cash game**: fixed blinds and rebuys. Your cards are dealt face down; tap to look |
 | **Teen Patti** | 2–10 | Blind/seen, chaal, raise, pack, show, side show, boot and pot limit. Whoever asks for a show or side show loses a tie |
 | **Liar’s Deck** | 2–6 | The bluffing card game from *Liar’s Bar*: play 1–3 cards face down as the table card, call “Liar!”, and the loser pulls the trigger on their own 6‑chamber revolver. Jokers are wild. Last one standing wins |
 | **Blackjack** | 1–7 | Everyone plays the dealer at the same time. Hit, stand, double, split (up to 4 hands). Blackjack pays 3:2. The dealer peeks for blackjack. Host sets decks (1–8), minimum bet and soft‑17 rule |
 
-**New to poker or Teen Patti?** Each player sees a hand-strength helper on their own phone: their chance to win against the players still in, a plain label (Weak / Average / Strong / Very strong), the name of their hand, Hold'em draws ("Flush draw: 9 cards complete it") and a tappable hand-rankings cheat sheet. The host can switch it off in the lobby for experienced groups.
-
+**New to poker or Teen Patti?** Each player sees a hand-strength helper on their own phone (each player can turn theirs off, and the host can turn it off for everyone): their chance to win against the players still in, a plain label (Weak / Average / Strong / Very strong), the name of their hand, Hold'em draws ("Flush draw: 9 cards complete it") and a tappable hand-rankings cheat sheet. 
 Card games use **play chips only**. Stacks carry over between hands and a chip count tracks who's up. The host can fold (or, in Blackjack, stand) for anyone who wanders off mid‑hand, and late arrivals can **Sit down** between hands.
 
 ---
