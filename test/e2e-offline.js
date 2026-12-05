@@ -100,7 +100,7 @@ function startServer() {
   }
   async function play(game, until, ms = 120000, hook) {
     await act(host, 'setGame', { game });
-    if (game === 'poker') await act(host, 'setOpt', { game: 'poker', key: 'mode', value: 'cash' });
+    if (game === 'poker' || game === 'teenpatti') await act(host, 'setOpt', { game, key: 'mode', value: 'cash' });
     await act(host, 'start', {});
     const t = Date.now(); let n = 0;
     while (!(await until((await st(host)).game))) {

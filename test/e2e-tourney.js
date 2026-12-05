@@ -90,6 +90,46 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   assert(/1st/.test(await text(phones[2], '.screen')) && /4th/.test(await text(phones[2], '.screen')), 'standings with places');
   await phones[2].page.screenshot({ path: 'test/shots/73-poker-tourney-over.png', fullPage: true });
   console.log(`Tournament won by ${fin.names[fin.winner]} after ${fin.handNo} hands; blinds reached ${lastBB}; side pot seen: ${sideShot}`);
+  // ---------- Teen Patti tournament ----------
+  await host.page.evaluate(() => window.__lpg.act('endGame', {}));
+  await tap(host, '[data-act=setGame][data-payload*=teenpatti]'); await sleep(300);
+  const tpLobby = await text(host, '.settings');
+  assert(/Game type/.test(tpLobby) && /Boot goes up every/.test(tpLobby) && !/Allow rebuys/.test(tpLobby), 'teen patti tournament settings');
+  await host.page.select('select[data-opt=levelHands]', '5'); await sleep(200);
+  await tap(host, '[data-act=start]');
+  await waitFor(async () => (await st(phones[1])).game && (await st(phones[1])).game.type === 'teenpatti', 8000, 'tp started');
+  let bootSeen = 10, tpShots = 0;
+  const t1 = Date.now();
+  while (true) {
+    const g = (await st(host)).game;
+    if (g.phase === 'over') break;
+    if (Date.now() - t1 > 240000) throw new Error('tp tournament too long');
+    if (g.phase === 'between') {
+      if (g.stakes && Number(g.stakes.next) > bootSeen) bootSeen = Number(g.stakes.next);
+      if (g.handNo === 5 && !tpShots) { await phones[0].page.screenshot({ path: 'test/shots/74-tp-between-boot.png', fullPage: true }); tpShots = 1; }
+      for (const ph of phones) { if (await tap(ph, '[data-act=deal]')) break; }
+      await sleep(200); continue;
+    }
+    if (g.handNo >= 6 && tpShots === 1) { await phones[0].page.screenshot({ path: 'test/shots/75-tp-tourney-hand.png', fullPage: true }); tpShots = 2; }
+    let acted = false;
+    for (const ph of phones) {
+      const s = await st(ph); const me = s.game.me; if (!me || !s.game.hand) continue;
+      if (me.sideshowFrom) { await tap(ph, '[data-act=sideshowReply]'); acted = true; break; }
+      if (!me.legal) continue;
+      const r = Math.random();
+      if (r < 0.2) await tap(ph, '[data-act=pack]');
+      else if (r < 0.35 && (await tap(ph, '[data-act=show]'))) {}
+      else if (r < 0.6 && (await tap(ph, '[data-act=bet][data-payload*=true]'))) {}
+      else await tap(ph, '[data-act=bet][data-payload*=false]');
+      acted = true; break;
+    }
+    await sleep(acted ? 120 : 200);
+  }
+  const tfin = (await st(host)).game;
+  assert.deepStrictEqual(Object.values(tfin.places).sort(), [1, 2, 3, 4], 'teen patti places 1-4');
+  assert(/wins the tournament/.test(await text(phones[3], '.over')), 'teen patti winner screen');
+  await phones[3].page.screenshot({ path: 'test/shots/76-tp-tourney-over.png', fullPage: true });
+  console.log(`Teen Patti tournament won by ${tfin.names[tfin.winner]} after ${tfin.handNo} hands; boot reached ${bootSeen}`);
   console.log(errors.length ? 'PAGE ERRORS:\n' + errors.join('\n') : 'No page errors');
   await browser.close(); server.kill();
   try { fs.unlinkSync(path.join(ROOT, '.rooms.json')); } catch (e) {}

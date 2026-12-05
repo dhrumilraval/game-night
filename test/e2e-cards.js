@@ -109,6 +109,7 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
   // ---------------- TEEN PATTI ----------------
   await act(host, 'endGame', {});
   await act(host, 'setGame', { game: 'teenpatti' });
+  await act(host, 'setOpt', { game: 'teenpatti', key: 'mode', value: 'cash' });
   await act(host, 'start', {});
   await waitFor(async () => { for (const p of phones) { const s = await st(p); if (!s.game || s.game.type !== 'teenpatti') return false; } return true; }, 10000, 'tp started');
   for (const p of phones) assert.strictEqual((await st(p)).game.me.cards, null, 'cards hidden until seen');

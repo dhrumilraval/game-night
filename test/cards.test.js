@@ -97,7 +97,7 @@ for (let t = 0; t < 400; t++) {
 }
 for (let t = 0; t < 400; t++) {
   const n = 2 + (t % 9);
-  const room = table(n, 'teenpatti', { potLimit: pick([0, 50, 100]), boot: pick([10, 50]) });
+  const room = table(n, 'teenpatti', { mode: 'cash', potLimit: pick([0, 50, 100]), boot: pick([10, 50]) });
   const g = room.game;
   for (let k = 0; k < 40; k++) {
     if (g.phase === 'between') {
@@ -240,4 +240,37 @@ function BLINDS_AT(g) { const M = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96,
     assert.strictEqual(pots.reduce((x, p) => x + p.amount, 0), E.view(room, b, conn).game.hand.pot, 'pots add up');
     console.log('Live side pots:', pots.map((p) => `${p.amount} (${p.eligible.length} players)`).join(' + '));
   }
+}
+
+/* ---------- Teen Patti tournament: rising boot, short stacks all in, places, one winner ---------- */
+{
+  let done = 0, maxHands = 0, shortAllIns = 0;
+  for (let t = 0; t < 300; t++) {
+    const n = 2 + (t % 8);
+    const room = table(n, 'teenpatti', { levelHands: pick([5, 8]), potLimit: pick([0, 100]) });
+    const g = room.game;
+    assert.strictEqual(g.settings.mode, 'tournament', 'tournament is the default');
+    assert.throws(() => E.handleAction(room, g.order[0], { type: 'rebuy' }), /No rebuys/);
+    let guard = 0;
+    while (g.phase !== 'over') {
+      if (g.phase === 'between') { E.handleAction(room, pick(g.order.filter((id) => g.stacks[id] > 0)), { type: 'deal' }); continue; }
+      const h = g.hand;
+      const M = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
+      const lv = Math.floor((g.handNo - 1) / g.settings.levelHands);
+      if (guard === 0 || h.stake === g.bootNow) assert.strictEqual(g.bootNow, g.settings.boot * (M[Math.min(lv, M.length - 1)] * Math.pow(2, Math.max(0, lv - M.length + 1))), 'boot follows the schedule');
+      if (h.players.some((id) => h.startStacks[id] < g.bootNow)) shortAllIns++;
+      if (h.sideshow) { E.handleAction(room, h.sideshow.to, { type: 'sideshowReply', accept: Math.random() < 0.5 }); continue; }
+      const id = h.turn, L = E.view(room, id, conn).game.me.legal;
+      const r = Math.random();
+      if (r < 0.2) E.handleAction(room, id, { type: 'pack' });
+      else if (r < 0.3 && L.canShow) E.handleAction(room, id, { type: 'show' });
+      else E.handleAction(room, id, { type: 'bet', raise: r > 0.75 && L.canRaise });
+      assert.strictEqual(Object.values(g.stacks).reduce((a, b) => a + b, 0) + (g.hand ? Object.values(g.hand.contrib).reduce((a, b) => a + b, 0) : 0), n * g.settings.stack, 'no chips created or lost');
+      if (++guard > 50000) throw new Error('teen patti tournament too long');
+    }
+    assert.deepStrictEqual(Object.values(g.places).sort((a, b) => a - b), [...Array(n).keys()].map((i) => i + 1), 'unique places 1..n');
+    assert.strictEqual(g.stacks[g.winner], n * g.settings.stack, 'winner holds every chip');
+    done++; maxHands = Math.max(maxHands, g.handNo);
+  }
+  console.log(`Teen Patti tournaments: ${done} finished with one winner (longest ${maxHands} hands; ${shortAllIns} hands had a short stack all in for the boot)`);
 }

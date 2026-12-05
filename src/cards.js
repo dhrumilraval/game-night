@@ -208,13 +208,16 @@ var CardGames = (function (E) {
   const BLINDS = { '5/10': [5, 10], '10/20': [10, 20], '25/50': [25, 50], '50/100': [50, 100] };
   /* Tournament blinds rise every few hands: x1, x2, x3, x4, x6, x8, x12 … of the starting blinds. */
   const LEVEL_MULT = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
-  function pBlindsFor(g, handNo) {
-    const sb0 = BLINDS[g.settings.blinds][0];
-    if (g.settings.mode !== 'tournament') return { level: 0, sb: sb0, bb: sb0 * 2, nextIn: null };
+  function levelFor(g, handNo) {
+    if (g.settings.mode !== 'tournament') return { level: 0, m: 1, nextIn: null };
     const N = g.settings.levelHands;
     const level = Math.floor(Math.max(0, handNo - 1) / N);
     const m = LEVEL_MULT[Math.min(level, LEVEL_MULT.length - 1)] * Math.pow(2, Math.max(0, level - LEVEL_MULT.length + 1));
-    return { level, sb: sb0 * m, bb: sb0 * m * 2, nextIn: N - ((Math.max(0, handNo - 1)) % N) };
+    return { level, m, nextIn: N - ((Math.max(0, handNo - 1)) % N) };
+  }
+  function pBlindsFor(g, handNo) {
+    const sb0 = BLINDS[g.settings.blinds][0], L = levelFor(g, handNo);
+    return { level: L.level, sb: sb0 * L.m, bb: sb0 * L.m * 2, nextIn: L.nextIn };
   }
   function pDeal(g) {
     const ok = (id) => g.stacks[id] > 0;
@@ -344,15 +347,15 @@ var CardGames = (function (E) {
       for (const p of pots) log(g, `🏆 ${p.winners.map((w) => nm(g, w)).join(' and ')} win${p.winners.length > 1 ? ' a split' : 's'} ${p.amount} with ${best[p.winners[0]].name}.`);
     }
     g.lastResult = res; g.hand = null; g.phase = 'between';
-    if (g.settings.mode === 'tournament') return pPlaces(g, h);
+    if (g.settings.mode === 'tournament') return tablePlaces(g, h.startStacks);
     for (const id of g.order) if (g.stacks[id] === 0) log(g, `${nm(g, id)} is out of chips${g.settings.rebuy ? ' and can rebuy' : ''}.`);
   }
   /* Tournament: busted players get finishing places; last one with chips wins. */
-  function pPlaces(g, h) {
+  function tablePlaces(g, startStacks) {
     g.places = g.places || {};
     const alive = g.order.filter((id) => g.stacks[id] > 0);
     // players who bust in the same hand: the one who started the hand with more chips finishes higher
-    const busted = g.order.filter((id) => g.stacks[id] === 0 && !g.places[id]).sort((a, b) => (h.startStacks[a] || 0) - (h.startStacks[b] || 0));
+    const busted = g.order.filter((id) => g.stacks[id] === 0 && !g.places[id]).sort((a, b) => (startStacks[a] || 0) - (startStacks[b] || 0));
     busted.forEach((id, i) => {
       g.places[id] = alive.length + busted.length - i;
       log(g, `💀 ${nm(g, id)} is out in ${ordinal(g.places[id])} place.`);
@@ -396,6 +399,7 @@ var CardGames = (function (E) {
     }
     const bl = pBlindsFor(g, g.phase === 'between' ? g.handNo + 1 : g.handNo);
     v.blinds = { sb: bl.sb, bb: bl.bb, level: bl.level + 1, nextIn: g.phase === 'between' && bl.nextIn ? bl.nextIn : bl.nextIn && bl.nextIn - 1, mode: g.settings.mode, current: g.blindsNow || [bl.sb, bl.bb] };
+    v.stakes = { mode: g.settings.mode, level: v.blinds.level, nextIn: v.blinds.nextIn, word: 'blinds', next: `${bl.sb}/${bl.bb}` };
     v.me = v.seated ? {
       hole: h && h.hole[pid] ? h.hole[pid] : null,
       inHand: !!(h && h.players.includes(pid) && !h.folded[pid]),
@@ -420,15 +424,21 @@ var CardGames = (function (E) {
   });
 
   /* ======================= TEEN PATTI ======================= */
+  const tBootFor = (g, handNo) => g.settings.boot * levelFor(g, handNo).m;
   function tDeal(g) {
-    const boot = g.settings.boot;
-    const ok = (id) => g.stacks[id] >= boot;
+    const tourney = g.settings.mode === 'tournament';
+    const boot = tBootFor(g, g.handNo + 1);
+    const ok = (id) => (tourney ? g.stacks[id] > 0 : g.stacks[id] >= boot); // tournament: a short stack goes all in for the boot
     const players = g.order.filter(ok);
-    if (players.length < 2) fail(`Need at least 2 players with ${boot}+ chips for the boot`);
+    if (players.length < 2) fail(tourney ? 'Need at least 2 players with chips' : `Need at least 2 players with ${boot}+ chips for the boot`);
     g.dealer = pickDealer(g, ok);
     g.handNo++;
+    const L = levelFor(g, g.handNo);
+    if (L.level > (g.level || 0)) log(g, `⬆️ The boot goes up to ${boot}.`);
+    g.level = L.level; g.bootNow = boot;
     const deck = newDeck();
-    const h = { players, cards: {}, seen: {}, packed: {}, allIn: {}, contrib: {}, stake: boot, turn: null, sideshow: null, reveals: {}, dealer: g.dealer, seg: [0], allInSeg: {} };
+    const h = { players, cards: {}, seen: {}, packed: {}, allIn: {}, contrib: {}, stake: boot, turn: null, sideshow: null, reveals: {}, dealer: g.dealer, seg: [0], allInSeg: {},
+      startStacks: Object.fromEntries(players.map((id) => [id, g.stacks[id]])) };
     for (const id of players) { h.cards[id] = [deck.pop(), deck.pop(), deck.pop()]; tPut(h, g, id, boot); }
     g.hand = h; g.phase = 'hand'; g.lastResult = null;
     log(g, `🃏 Hand ${g.handNo}: ${nm(g, g.dealer)} deals. Boot ${boot} each, pot ${sum(h.contrib)}.`);
@@ -443,7 +453,7 @@ var CardGames = (function (E) {
     if (h.allIn[id] && h.allInSeg[id] === undefined) { h.allInSeg[id] = h.seg.length - 1; h.seg.push(0); }
     return paid;
   }
-  const potLimit = (g) => (g.settings.potLimit ? g.settings.potLimit * g.settings.boot : Infinity);
+  const potLimit = (g) => (g.settings.potLimit ? g.settings.potLimit * (g.bootNow || g.settings.boot) : Infinity);
   function tLegal(g, id) {
     const h = g.hand, seen = !!h.seen[id];
     const live = h.players.filter((x) => !h.packed[x]);
@@ -557,7 +567,9 @@ var CardGames = (function (E) {
     tClose(g);
   }
   function tClose(g) {
+    const h = g.hand;
     g.hand = null; g.phase = 'between';
+    if (g.settings.mode === 'tournament') return tablePlaces(g, h.startStacks);
     for (const id of g.order) if (g.stacks[id] < g.settings.boot) log(g, `${nm(g, id)} can’t cover the boot${g.settings.rebuy ? ' and can rebuy' : ''}.`);
   }
   function tView(g, pid) {
@@ -566,8 +578,12 @@ var CardGames = (function (E) {
       v.hand = {
         players: h.players, seen: h.seen, packed: h.packed, allIn: h.allIn, contrib: h.contrib, pot: sum(h.contrib),
         stake: h.stake, turn: h.sideshow ? null : h.turn, sideshow: h.sideshow, dealer: h.dealer, potLimit: potLimit(g) === Infinity ? 0 : potLimit(g),
+        boot: g.bootNow,
       };
     }
+    const Ln = levelFor(g, g.phase === 'between' ? g.handNo + 1 : g.handNo);
+    v.stakes = { mode: g.settings.mode, level: Ln.level + 1, nextIn: g.phase === 'between' ? Ln.nextIn : Ln.nextIn && Ln.nextIn - 1,
+      word: 'boot', next: String(tBootFor(g, g.handNo + 1)), current: g.bootNow || g.settings.boot };
     const inHand = !!(h && h.players.includes(pid));
     const mine = inHand && h.seen[pid] ? h.cards[pid] : null;
     v.me = v.seated ? {
@@ -581,11 +597,14 @@ var CardGames = (function (E) {
   }
   E.register('teenpatti', {
     name: 'Teen Patti', min: 2, max: 10,
-    defaults: { stack: 1000, boot: 10, potLimit: 100, rebuy: true, hints: true },
-    options: { stack: [500, 1000, 2000, 5000], boot: [5, 10, 20, 50], potLimit: [0, 50, 100, 200, 500], rebuy: [true, false], hints: [true, false] },
+    defaults: { mode: 'tournament', stack: 1000, boot: 10, levelHands: 8, potLimit: 100, rebuy: true, hints: true },
+    options: { mode: ['tournament', 'cash'], stack: [500, 1000, 2000, 5000], boot: [5, 10, 20, 50], levelHands: [5, 8, 10, 15], potLimit: [0, 50, 100, 200, 500], rebuy: [true, false], hints: [true, false] },
     start(room) {
       const g = tableStart(room, 'teenpatti', 2, 10, room.settings.teenpatti);
-      log(g, `Teen Patti: ${g.settings.stack} chips each, boot ${g.settings.boot}${g.settings.potLimit ? `, pot limit ${g.settings.potLimit * g.settings.boot}` : ''}.`);
+      g.places = {}; g.level = 0;
+      log(g, g.settings.mode === 'tournament'
+        ? `Teen Patti tournament: ${g.settings.stack} chips each, the boot starts at ${g.settings.boot} and goes up every ${g.settings.levelHands} hands. Last one with chips wins.`
+        : `Teen Patti: ${g.settings.stack} chips each, boot ${g.settings.boot}${g.settings.potLimit ? `, pot limit ${g.settings.potLimit * g.settings.boot}` : ''}.`);
       tDeal(g); return g;
     },
     action: tAction, view: tView,

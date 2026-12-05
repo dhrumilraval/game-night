@@ -1,6 +1,6 @@
 {
   "name": "game-night",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Secret Hitler, Mafia, Texas Hold'em, Teen Patti, Blackjack and Liar's Deck for the phones in the room. Online, or offline over a hotspot with QR pairing or a local server.",
   "main": "server.js",
   "scripts": {

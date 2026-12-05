@@ -795,11 +795,16 @@
         stack: ['Starting chips', (v) => v], blinds: [st.mode === 'tournament' ? 'Starting blinds' : 'Blinds', (v) => v],
         levelHands: ['Blinds go up every', (v) => `${v} hands`], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'],
       },
-      teenpatti: { stack: ['Starting chips', (v) => v], boot: ['Boot (everyone pays to play a hand)', (v) => v], potLimit: ['Pot limit', (v) => (v ? `${v * st.boot} (${v}× boot)` : 'No limit')], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'] },
+      teenpatti: {
+        mode: ['Game type', (v) => (v === 'tournament' ? 'Tournament: boot rises, no rebuys, one winner' : 'Cash game: fixed boot, rebuys allowed')],
+        stack: ['Starting chips', (v) => v], boot: [st.mode === 'tournament' ? 'Starting boot (everyone pays to play a hand)' : 'Boot (everyone pays to play a hand)', (v) => v],
+        levelHands: ['Boot goes up every', (v) => `${v} hands`],
+        potLimit: ['Pot limit', (v) => (v ? `${v}× the boot (${v * st.boot} to start)` : 'No limit')], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'],
+      },
       blackjack: { stack: ['Starting chips', (v) => v], minBet: ['Minimum bet', (v) => `${v} (max ${v * 50})`], decks: ['Decks in the shoe', (v) => v], h17: ['Dealer hits soft 17'], rebuy: ['Allow rebuys'] },
     }[type];
     if (!LBL) return '';
-    const skip = type === 'poker' ? (st.mode === 'tournament' ? ['rebuy'] : ['levelHands']) : [];
+    const skip = type === 'poker' || type === 'teenpatti' ? (st.mode === 'tournament' ? ['rebuy'] : ['levelHands']) : [];
     const keys = Object.keys(LBL).filter((k) => !skip.includes(k));
     if (!host) {
       return `<p class="small muted">${keys.map((k) => {
@@ -846,7 +851,8 @@
       'Side show: a seen player can pay a chaal and ask the previous seen player to compare cards privately. If they accept, the weaker hand packs.',
       'Show: when only two players are still betting, either can pay to see both hands. The best hand wins the pot, and the player who asked loses a tie.',
       'Hands from best to worst: trail (three of a kind), pure sequence, sequence, color, pair, high card. A-K-Q is the top sequence, then A-2-3.',
-      'Chips are for fun only. If the pot reaches the pot limit, everyone left shows their cards.',
+      'Tournament (the default): the boot goes up every few hands and there are no rebuys. If you can’t cover the boot, you play the hand all in with what you have. Last player with chips wins.',
+      'Chips are for fun only. If the pot reaches the pot limit (a multiple of the current boot), everyone left shows their cards.',
     ];
     const blackjack = [
       'Everyone plays against the dealer, not each other, and all at the same time. Place a bet, then get two cards. The dealer shows one card.',
@@ -1073,7 +1079,7 @@
   }
   const chipsFmt = (n) => Number(n).toLocaleString('en-IN');
   const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
-  const isTourney = (g) => g.type === 'poker' && g.settings.mode === 'tournament';
+  const isTourney = (g) => (g.type === 'poker' || g.type === 'teenpatti') && g.settings.mode === 'tournament';
   function standings(g) {
     if (isTourney(g)) {
       const rows = g.board.slice().sort((a, b) => (g.places[a.id] || 0) - (g.places[b.id] || 0) || b.stack - a.stack);
@@ -1101,8 +1107,8 @@
     }
     const canRebuy = me && g.settings.rebuy && !isTourney(g) && g.stacks[state.you] < g.settings.stack / 2;
     let actions = '';
-    const bl = g.blinds;
-    const blindNote = bl && bl.mode === 'tournament' ? `<p class="small center blindnote">Next hand: blinds <b>${chipsFmt(bl.sb)}/${chipsFmt(bl.bb)}</b> (level ${bl.level}). They go up in ${bl.nextIn} hand${bl.nextIn === 1 ? '' : 's'}.</p>` : '';
+    const sk = g.stakes;
+    const blindNote = sk && sk.mode === 'tournament' ? `<p class="small center blindnote">Next hand: ${sk.word} <b>${esc(sk.next)}</b> (level ${sk.level}). ${sk.word === 'boot' ? 'It goes' : 'They go'} up in ${sk.nextIn} hand${sk.nextIn === 1 ? '' : 's'}.</p>` : '';
     const out = isTourney(g) && g.places[state.you];
     if (!g.seated) actions = isTourney(g) ? '<p class="muted center">This tournament has started. You can join the next one.</p>' : btn('Sit down at the table', 'sitIn', {}, 'primary block big-btn');
     else if (out) actions = `<h2 class="center">You finished ${ordinal(g.places[state.you])}</h2><p class="muted center">You can keep watching. Anyone still in deals the next hand.</p>`;
@@ -1195,9 +1201,11 @@
     const g = state.game, h = g.hand, me = g.me;
     let top = '';
     if (h) {
-      top = `<section class="card felt tp"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo}</span><span class="pot">Pot ${chipsFmt(h.pot)}</span></div>
+      const sk = g.stakes;
+      top = `<section class="card felt tp"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo} · boot ${chipsFmt(h.boot || g.settings.boot)}</span><span class="pot" ${A('pot:' + g.handNo + ':' + h.pot, 450)}>Pot ${chipsFmt(h.pot)}</span></div>
         <div class="stakes"><div><span class="eyebrow">Blind bet</span><b>${chipsFmt(h.stake)}</b></div><div><span class="eyebrow">Chaal (seen)</span><b>${chipsFmt(h.stake * 2)}</b></div>
-        <div><span class="eyebrow">Pot limit</span><b>${h.potLimit ? chipsFmt(h.potLimit) : 'None'}</b></div></div></section>`;
+        <div><span class="eyebrow">Pot limit</span><b>${h.potLimit ? chipsFmt(h.potLimit) : 'None'}</b></div></div>
+        ${sk && sk.mode === 'tournament' ? `<p class="small dim center">Level ${sk.level} · the boot goes up ${sk.nextIn ? `after ${sk.nextIn} more hand${sk.nextIn === 1 ? '' : 's'}` : 'next hand'}</p>` : ''}</section>`;
       if (me && me.inHand) {
         if (me.seen) top += myCards(me.cards, `<p class="center best">${esc(me.handName)}</p>`) + tpHints(g);
         else top += `<section class="card mine"><div class="eyebrow">Your cards · you’re playing blind</div><div class="hand">${[0, 1, 2].map((_, i) => card(null, 'lg', `tpb:${g.id}:${g.handNo}:${i}`, i * 90)).join('')}</div>
@@ -1206,8 +1214,10 @@
         if (me.reveals.length) top += `<section class="card"><div class="eyebrow">Side show (only you can see this)</div>${me.reveals.map((r) => `<div class="shown"><span class="grow"><b>${N(r.who)}</b><br><span class="small muted">${esc(r.name)}</span></span>${r.cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')}</section>`;
       }
       top += tpAction(g);
-    } else top = betweenPanel(g, `Deal hand ${g.handNo + 1} (boot ${g.settings.boot})`);
-    return header() + top + tpSeats(g) + standings(g) + logBox(g.log) + cardHostTools(g);
+    } else if (g.phase === 'over') {
+      top = overBox(`${N(g.winner)} wins the tournament`, 'lib') + betweenPanel(g, '').replace(/<section class="card">[\s\S]*$/, '');
+    } else top = betweenPanel(g, `Deal hand ${g.handNo + 1} (boot ${chipsFmt(g.stakes ? g.stakes.next : g.settings.boot)})`);
+    return header() + top + tpSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
   }
   function tpAction(g) {
     const h = g.hand, me = g.me;
@@ -1241,7 +1251,8 @@
       if (inHand && !h.packed[id]) b.push(h.seen[id] ? '<span class="badge gold">Seen</span>' : '<span class="badge">Blind</span>');
       if (inHand && h.packed[id]) b.push('<span class="badge">Packed</span>');
       if (inHand && h.allIn[id]) b.push('<span class="badge red">All in</span>');
-      if (h && !inHand) b.push('<span class="badge">Sitting out</span>');
+      if (isTourney(g) && g.places[id] && g.places[id] > 1) b.push(`<span class="badge">Out · ${ordinal(g.places[id])}</span>`);
+      else if (h && !inHand) b.push('<span class="badge">Sitting out</span>');
       const inPot = inHand ? `<span class="bet">${chipsFmt(h.contrib[id] || 0)}</span>` : '';
       const turn = h && (h.turn === id || (h.sideshow && h.sideshow.to === id));
       return `<li class="${turn ? 'turn' : ''} ${h && (!inHand || h.packed[id]) ? 'faded' : ''}"><span class="dot ${p && p.connected ? '' : 'off'}"></span>
