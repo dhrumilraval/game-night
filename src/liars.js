@@ -118,6 +118,22 @@ var LiarsDeck = (function (E) {
     const pickI = hand.findIndex((c) => c === g.table || c === 'J');
     return action(g, id, { type: 'play', cards: [pickI >= 0 ? pickI : 0] });
   }
+  /* host removes a player who walked away */
+  function remove(g, t) {
+    g.left[t] = true; g.alive[t] = false; g.hands[t] = [];
+    log(g, `🚪 ${nm(g, t)} left the game.`);
+    const alive = aliveIds(g);
+    if (alive.length === 1) {
+      g.phase = 'over'; g.winner = alive[0]; g.turn = null;
+      g.winReason = `${nm(g, alive[0])} is the last one standing.`;
+      log(g, `🏁 ${g.winReason}`); return;
+    }
+    // if they were in the middle of things, deal a fresh round so nobody is stuck waiting on them
+    if (g.turn === t || (g.phase === 'play' && g.lastPlay && g.lastPlay.by === t)) {
+      log(g, 'The cards are dealt again.');
+      newRound(g, nextFrom(g.order, t, (id) => g.alive[id]));
+    }
+  }
   function view(g, pid) {
     const inGame = g.order.includes(pid);
     return {
@@ -125,14 +141,14 @@ var LiarsDeck = (function (E) {
       table: g.table, turn: g.turn, counts: Object.fromEntries(g.order.map((id) => [id, g.hands[id].length])),
       lastPlay: g.lastPlay ? { by: g.lastPlay.by, count: g.lastPlay.cards.length } : null,
       reveal: g.reveal, shot: g.shot, pulls: Object.fromEntries(g.order.map((id) => [id, g.guns[id].pulls])),
-      winner: g.winner, winReason: g.winReason, log: g.log,
+      winner: g.winner, winReason: g.winReason, log: g.log, left: g.left || {},
       me: inGame ? {
         hand: g.hands[pid], mustCall: g.phase === 'play' && g.turn === pid && mustCall(g, pid),
         canCall: g.phase === 'play' && g.turn === pid && !!g.lastPlay && g.lastPlay.by !== pid,
       } : null,
     };
   }
-  E.register('liars', { name: 'Liar’s Deck', min: 2, max: 6, defaults: {}, start, action, view, force });
+  E.register('liars', { name: 'Liar’s Deck', min: 2, max: 6, defaults: {}, start, action, view, force, remove });
   return { deckFor, RANK_NAME, PLURAL };
 })(typeof Engine !== 'undefined' ? Engine : require('./engine.js'));
 if (typeof module !== 'undefined') module.exports = LiarsDeck;

@@ -39,6 +39,9 @@
   /* ======================= HOST ======================= */
   const Host = {
     room: null, peer: null, conns: new Set(), retrying: false, fresh: false, mode: 'p2p',
+    /* guests' remembered connection identities (no-internet mode), so they can reconnect with one scan */
+    idents() { const v = store.get('lpg-host-idents'); return v && this.room && v.code === this.room.code ? v.map : {}; },
+    rememberIdent(pid, id) { const map = this.idents(); map[pid] = { fp: id.fp, ufrag: id.ufrag, pwd: id.pwd }; store.set('lpg-host-idents', { code: this.room.code, map }); },
     start(room, fresh) { this.room = room; this.fresh = !!fresh; this.save(); this.local(); this.open(); },
     save() { store.set('lpg-host-room', this.room); },
     open() {
@@ -93,6 +96,8 @@
       if (m.t === 'hello') {
         try {
           const pid = Engine.join(this.room, { pid: m.pid, name: m.name }, (id) => this.isConnected(id, conn));
+          const ok = (x) => typeof x === 'string' && /^[A-Za-z0-9+/:=-]{4,200}$/.test(x);
+          if (m.ident && ok(m.ident.fp) && ok(m.ident.ufrag) && ok(m.ident.pwd)) this.rememberIdent(pid, m.ident);
           for (const c of this.conns) if (c !== conn && c.pid === pid) { try { c.close(); } catch (e) {} this.conns.delete(c); }
           conn.pid = pid;
           conn.send({ t: 'welcome', pid, code: this.room.code });
@@ -151,7 +156,7 @@
       this.conn = conn; this.welcomed = false;
       // say hello as soon as the channel opens, and keep repeating until the host answers
       // (covers a channel that opened before we started listening, or a hello lost on a flaky hotspot)
-      const hello = () => { if (this.conn === conn && conn.open && !this.welcomed) conn.send({ t: 'hello', pid: this.pid, name: this.name }); };
+      const hello = () => { if (this.conn === conn && conn.open && !this.welcomed) conn.send({ t: 'hello', pid: this.pid, name: this.name, ident: this.ident || undefined }); };
       conn.on('open', hello);
       hello();
       const iv = setInterval(() => { if (this.conn !== conn || conn.closedFlag || this.welcomed) clearInterval(iv); else hello(); }, 1500);
@@ -376,6 +381,38 @@
     return () => { stopped = true; };
   }
 
+  /* This phone's remembered connection identity: a certificate kept in IndexedDB plus fixed ICE
+   * credentials. With it, the host can rebuild our side of a connection by itself, so reconnecting
+   * takes a single scan of the host's code. Browsers that can't store the certificate fall back to
+   * normal two-way pairing. */
+  const Ident = {
+    cache: undefined,
+    db() { return new Promise((res, rej) => { const r = indexedDB.open('game-night', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
+    async read() { const d = await this.db(); return new Promise((res) => { const q = d.transaction('kv').objectStore('kv').get('identity'); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); }); },
+    async write(v) { const d = await this.db(); return new Promise((res, rej) => { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, 'identity'); t.oncomplete = res; t.onerror = () => rej(t.error); }); },
+    async get() {
+      if (this.cache !== undefined) return this.cache;
+      try {
+        let id = await this.read();
+        if (!id || !id.cert || (id.cert.expires && id.cert.expires < Date.now() + 86400e3)) {
+          const cert = await RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' });
+          const pc = new RTCPeerConnection({ certificates: [cert] }); pc.createDataChannel('x');
+          const fp = ((await pc.createOffer()).sdp.match(/a=fingerprint:sha-256 (\S+)/) || [])[1]; pc.close();
+          const rnd = (n) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'[b % 62]).join('');
+          await this.write({ cert, fp, ufrag: rnd(8), pwd: rnd(24) });
+          id = await this.read(); // must survive a round trip, or it won't survive a reload
+        }
+        this.cache = id && id.cert && id.fp ? id : null;
+      } catch (e) { this.cache = null; }
+      return this.cache;
+    },
+    async public() { const id = await this.get(); return id ? { fp: id.fp, ufrag: id.ufrag, pwd: id.pwd } : null; },
+  };
+  function answerFor(ident) { // the guest's side of the connection, rebuilt by the host
+    return ['v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0', 'a=msid-semantic: WMS', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',
+      `a=ice-ufrag:${ident.ufrag}`, `a=ice-pwd:${ident.pwd}`, `a=fingerprint:sha-256 ${ident.fp}`, 'a=setup:active', 'a=mid:0', 'a=sctp-port:5000', 'a=max-message-size:262144', ''].join('\r\n');
+  }
+
   const Pair = {
     el: null, stopScan: null, pending: null, poll: null,
     canPair() { return !LOCAL && 'RTCPeerConnection' in window; },
@@ -419,6 +456,7 @@
       Object.assign(Guest, { mode: 'qr', name, pid: pid || null, stopped: false, conn: null });
       this.show('<div class="waiting"><div class="spinner"></div><h2>Getting ready…</h2><p class="muted">Allow the camera if asked. You’ll need it to scan the host’s code.</p></div>');
       try { await Cam.get(); } catch (e) { /* text fallback still works */ }
+      Guest.ident = await Ident.public(); // shared with the host in our hello, for one-scan reconnects later
       let pc, dc, code;
       try {
         pc = new RTCPeerConnection(RTC_CONF);
@@ -502,6 +540,84 @@
         }
       }, 400);
     },
+    /* ---------- one-scan reconnect ---------- */
+    async hostReconnect(pid) {
+      const ident = Host.idents()[pid];
+      const name = (Host.room.players.find((p) => p.id === pid) || {}).name || 'Player';
+      if (!ident) return this.hostAdd(); // this phone never shared an identity: pair the long way
+      this.show('<div class="waiting"><div class="spinner"></div><h2>Making a reconnect code…</h2></div>');
+      try { await Cam.get(); } catch (e) {} // camera permission lets the browser share this phone's real network address
+      let code, conn;
+      try {
+        const pc = new RTCPeerConnection(RTC_CONF);
+        const dc = pc.createDataChannel('gn', { negotiated: true, id: 0 });
+        await pc.setLocalDescription(await pc.createOffer());
+        await gathered(pc);
+        await pc.setRemoteDescription({ type: 'answer', sdp: answerFor(ident) });
+        code = Codec.encode(pc.localDescription.sdp, 'r', `${Host.room.code}.${pid}`);
+        conn = dcConn(pc, dc);
+        Host.onConn(conn);
+        setTimeout(() => { if (!conn.pid) conn.close(); }, 180000);
+      } catch (e) { return this.hostAdd(); }
+      Cam.stop();
+      this.show(`<div class="eyebrow">Reconnect · one scan</div><h2>${esc(name)}: scan this</h2>
+        <p class="small muted">On ${esc(name)}’s phone, tap <b>Scan the host’s code</b>.</p>${this.qr(code)}
+        <p class="center" id="pairStatus"><span class="muted">Waiting for ${esc(name)}…</span></p>
+        ${this.textFallback(code, null)}
+        <button class="ghost block" data-pair="hadd">Not working? Pair the long way (two scans)</button>
+        <button class="ghost block" data-pair="cancel">Close</button>`);
+      clearInterval(this.poll);
+      this.poll = setInterval(() => {
+        if (conn.pid === pid && conn.open) {
+          clearInterval(this.poll); this.poll = null;
+          const still = Host.room.players.filter((p) => p.id !== pid && p.id !== Host.room.hostId && !Host.isConnected(p.id));
+          this.show(`<div class="pairok">✓</div><h2 class="center">${esc(name)} is back</h2>
+            ${still.length ? `<button class="primary block big-btn" data-pair="hre" data-pid="${esc(still[0].id)}">Reconnect ${esc(still[0].name)}</button>` : ''}
+            <button class="${still.length ? '' : 'primary '}block" data-pair="cancel">Done</button>`);
+        }
+      }, 400);
+    },
+    async guestScanOne() {
+      await this.scanStep('Scan the host’s code', 'Reconnect', (t) => this.guestOneAccept(t));
+    },
+    async guestOneAccept(text) {
+      if (this.stopScan) this.stopScan(); this.stopScan = null;
+      let d;
+      try {
+        d = Codec.decode(text);
+        if (d.kind !== 'r') throw new Error(d.kind === 'a' ? 'That’s a pairing reply. Use “Pair the long way” for that.' : 'That’s a player’s code. Scan the code on the host’s phone.');
+        const forPid = d.extra.split('.')[1];
+        if (forPid !== Guest.pid) {
+          const who = state && state.players && (state.players.find((p) => p.id === forPid) || {}).name;
+          throw new Error(`That code is for ${who || 'another player'}. Ask the host for yours.`);
+        }
+      } catch (e) { toast(e.message); return this.guestScanOne(); }
+      const id = await Ident.get();
+      const longWay = '<button class="primary block" data-pair="retry">Pair the long way</button><button class="ghost block" data-pair="cancel">Cancel</button>';
+      if (!id) return this.show(`<h2>This phone needs the long way</h2><p class="muted">This browser can’t remember its connection keys, so it has to pair with two scans.</p>${longWay}`);
+      this.show('<div class="waiting"><div class="spinner"></div><h2>Reconnecting…</h2><p class="muted">Both phones must be on the same Wi-Fi or hotspot.</p></div>');
+      let pc, dc;
+      try {
+        pc = new RTCPeerConnection({ iceServers: [], certificates: [id.cert] });
+        dc = pc.createDataChannel('gn', { negotiated: true, id: 0 });
+        await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
+        const ans = (await pc.createAnswer()).sdp
+          .replace(/a=ice-ufrag:\S+/, `a=ice-ufrag:${id.ufrag}`).replace(/a=ice-pwd:\S+/, `a=ice-pwd:${id.pwd}`).replace(/a=setup:\S+/, 'a=setup:active');
+        await pc.setLocalDescription({ type: 'answer', sdp: ans });
+      } catch (e) {
+        try { pc && pc.close(); } catch (er) {}
+        return this.show(`<h2>One-scan reconnect isn’t supported here</h2><p class="muted">${esc(e.message)}</p>${longWay}`);
+      }
+      Guest.code = d.extra.split('.')[0];
+      Guest.ident = { fp: id.fp, ufrag: id.ufrag, pwd: id.pwd };
+      const conn = dcConn(pc, dc);
+      Guest.attachConn(conn);
+      const t = setTimeout(() => {
+        if (!conn.open) this.show(`<h2>Couldn’t reconnect</h2><p class="muted">Check both phones are on the same Wi-Fi or hotspot, then try again.</p>
+          <button class="primary block" data-pair="g1">Scan again</button><button class="block" data-pair="retry">Pair the long way</button><button class="ghost block" data-pair="cancel">Cancel</button>`);
+      }, 15000);
+      conn.on('open', () => clearTimeout(t));
+    },
   };
   document.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-pair]');
@@ -515,6 +631,8 @@
       case 'gscan': return Pair.guestScan();
       case 'retry': return Pair.guestStart(Guest.name, Guest.pid);
       case 'hadd': return Pair.hostAdd();
+      case 'hre': return Pair.hostReconnect(b.dataset.pid);
+      case 'g1': return Pair.guestScanOne();
       case 'copy': {
         const t = document.getElementById('pairMine');
         try { await navigator.clipboard.writeText(t.value); toast('Code copied'); } catch (er) { t.select(); toast('Select the text and copy it'); }
@@ -609,7 +727,7 @@
     return `<header class="top"><div><span class="brand">${title}</span><span class="sub">Room ${esc(state.code)} · ${esc(me ? me.name : '')}${session && session.role.startsWith('q') ? ' · no internet' : ''}</span></div>` +
       (qh ? `<button class="mini addp" data-act="pairAdd">+ Player</button>` : `<span class="net ${net.status}">${label}</span>`) + '</header>' +
       (net.status !== 'online' && net.msg ? `<div class="banner">${esc(net.msg)}</div>` : '') +
-      (away ? `<div class="banner">${away} player${away > 1 ? 's are' : ' is'} disconnected. On their phone they tap <b>Reconnect</b>; then you tap <b>+ Player</b> and scan. ${btn('Reconnect a player', 'pairAdd', {}, 'mini')}</div>` : '');
+      (away ? `<div class="banner away"><span>Disconnected: tap a name, then they scan your code.</span><span class="awaybtns">${state.players.filter((p) => !p.connected).map((p) => btn(`Reconnect ${esc(p.name)}`, 'pairRe', { target: p.id }, 'mini')).join('')}</span></div>` : '');
   }
   function logBox(log) {
     const items = log.slice().reverse();
@@ -621,7 +739,32 @@
     if (!isHost()) return '';
     const g = state.game;
     if (g.phase === 'over') return '';
-    return `<div class="tools">${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone?' })}</div>`;
+    return `<div class="tools">${removeTools(g)}${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone?' })}</div>`;
+  }
+  /* Host: take a player who walked away out of the game, so everyone else can keep playing. */
+  const REMOVE_WHAT = {
+    sh: 'They count as executed. If they were Hitler, the game ends with no winner.',
+    mafia: 'They count as dead, and votes or picks on them are cleared.',
+    liars: 'They’re out. If it was their turn, the cards are dealt again.',
+    poker: 'They fold this hand and leave the table.',
+    teenpatti: 'They pack this hand and leave the table.',
+    blackjack: 'They stand this round and leave the table.',
+  };
+  function removeTools(g) {
+    if (!isHost() || g.phase === 'over') return '';
+    const left = g.left || {}, table = ['poker', 'teenpatti', 'blackjack'].includes(g.type);
+    const ids = g.order.filter((id) => id !== state.you && !left[id] && (table || g.alive[id]));
+    if (!ids.length) return '';
+    const conn = (id) => (state.players.find((p) => p.id === id) || {}).connected;
+    ids.sort((a, b) => (conn(a) ? 1 : 0) - (conn(b) ? 1 : 0));
+    const tourney = table && g.settings && g.settings.mode === 'tournament';
+    const what = REMOVE_WHAT[g.type] + (tourney ? ' In a tournament they finish in last place still open.' : table ? ' They keep their chips and can sit back down later.' : '');
+    return `<details class="removebox" ${ui.removeOpen ? 'open' : ''}><summary data-act="toggleRemove">Remove a player who left</summary>
+      <p class="small muted">${what} They stay in the room and can watch.</p>
+      <div class="awaybtns">${ids.map((id) => btn(`<span class="dot ${conn(id) ? '' : 'off'}"></span> ${N(id)}`, 'dropPlayer', { target: id }, 'mini', { confirm: `Take ${state.game.names[id] || 'this player'} out of the game? ${what}` })).join('')}</div></details>`;
+  }
+  function leftNote(g) {
+    return g.left && g.left[state.you] ? '<div class="banner">The host took you out of this game while you were away. You can watch, and join the next one.</div>' : '';
   }
   function overBox(title, cls) {
     const g = state.game;
@@ -888,7 +1031,7 @@
     const alive = me && g.alive[you];
     const wait = (h, p) => `<section class="card panel"><h2>${h}</h2><p class="muted">${p}</p></section>`;
     if (g.phase === 'over') return '';
-    let deadNote = me && !alive ? '<div class="banner">You were executed. Stay silent for the rest of the game.</div>' : '';
+    let deadNote = me && !alive && !g.left[state.you] ? '<div class="banner">You were executed. Stay silent for the rest of the game.</div>' : '';
     switch (g.phase) {
       case 'nominate':
         if (isPres && alive) return deadNote + `<section class="card panel act"><h2>You’re the Presidential Candidate</h2><p>Nominate a Chancellor.</p>${picker(g.eligible, 'nominate', 'Nominate %')}</section>`;
@@ -950,7 +1093,7 @@
       if (g.phase === 'nominate' && g.alive[id] && id !== g.president && !g.eligible.includes(id)) b.push('<span class="badge">Term-limited</span>');
       if (g.phase === 'vote' && g.voted.includes(id)) b.push('<span class="badge">Voted</span>');
       if (g.roles) b.push(`<span class="badge ${g.roles[id] === 'liberal' ? 'blue' : 'red'}">${SH_ROLE[g.roles[id]]}</span>`);
-      return `<li class="${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span><span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}${g.alive[id] ? '' : ' <span class="muted">· executed</span>'}</span>${b.join('')}</li>`;
+      return `<li class="${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span><span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}${g.alive[id] ? '' : ` <span class="muted">· ${g.left[id] ? 'left' : 'executed'}</span>`}</span>${b.join('')}</li>`;
     }).join('')}</ul></section>`;
   }
   function shLastVote(g) {
@@ -973,8 +1116,8 @@
   }
   function renderSH() {
     const g = state.game;
-    const over = g.phase === 'over' ? overBox(g.winner === 'liberal' ? 'Liberals win' : 'Fascists win', g.winner === 'liberal' ? 'lib' : 'fas') : '';
-    return header() + over + shRole(g) + shPanel(g) + shBoards(g) + shPlayers(g) + shLastVote(g) + logBox(g.log) + hostTools();
+    const over = g.phase === 'over' ? overBox(g.winner === 'liberal' ? 'Liberals win' : g.winner === 'fascist' ? 'Fascists win' : 'No winner', g.winner === 'liberal' ? 'lib' : g.winner === 'fascist' ? 'fas' : '') : '';
+    return header() + leftNote(g) + over + shRole(g) + shPanel(g) + shBoards(g) + shPlayers(g) + shLastVote(g) + logBox(g.log) + hostTools();
   }
 
   /* ======================= MAFIA ======================= */
@@ -1043,13 +1186,13 @@
       const p = state.players.find((x) => x.id === id);
       const role = g.roles[id] || (team.includes(id) ? 'mafia' : null);
       const b = role ? `<span class="badge ${MROLE[role].cls}">${MROLE[role].title}</span>` : '';
-      return `<li class="${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span><span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}${g.alive[id] ? '' : ' <span class="muted">· out</span>'}</span>${b}</li>`;
+      return `<li class="${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span><span class="grow">${N(id)}${id === state.you ? ' <span class="muted">(you)</span>' : ''}${g.alive[id] ? '' : ` <span class="muted">· ${g.left[id] ? 'left' : 'out'}</span>`}</span>${b}</li>`;
     }).join('')}</ul></section>`;
   }
   function renderMafia() {
     const g = state.game;
     const over = g.phase === 'over' ? overBox(g.winner === 'town' ? 'The Town wins' : 'The Mafia win', g.winner === 'town' ? 'lib' : 'fas') : '';
-    return header() + over + mafiaRole(g) + mafiaPanel(g) + mafiaPlayers(g) + logBox(g.log) + hostTools();
+    return header() + leftNote(g) + over + mafiaRole(g) + mafiaPanel(g) + mafiaPlayers(g) + logBox(g.log) + hostTools();
   }
 
   /* ======================= ANIMATIONS =======================
@@ -1124,7 +1267,7 @@
     const h = g.hand;
     const stuck = h && (h.turn || (h.sideshow && h.sideshow.to));
     return `<div class="tools">${stuck ? btn(`${g.type === 'poker' ? 'Fold' : 'Pack'} for ${N(h.turn || h.sideshow.to)} (if they’re away)`, 'forceFold', {}, 'ghost block', { confirm: 'Fold/pack for the player whose turn it is?' }) : ''}
-      ${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone? Chip counts are lost.' })}</div>`;
+      ${removeTools(g)}${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone? Chip counts are lost.' })}</div>`;
   }
   function myCards(cards, extra) {
     const hidden = ui.cardsHidden;
@@ -1149,7 +1292,7 @@
     } else if (g.phase === 'over') {
       top = overBox(`${N(g.winner)} wins the tournament`, 'lib') + betweenPanel(g, '').replace(/<section class="card">[\s\S]*$/, '');
     } else top = betweenPanel(g, `Deal hand ${g.handNo + 1}`);
-    return header() + top + pokerSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
+    return header() + leftNote(g) + top + pokerSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
   }
   function pokerAction(g) {
     const h = g.hand, me = g.me, L = me && me.legal;
@@ -1217,7 +1360,7 @@
     } else if (g.phase === 'over') {
       top = overBox(`${N(g.winner)} wins the tournament`, 'lib') + betweenPanel(g, '').replace(/<section class="card">[\s\S]*$/, '');
     } else top = betweenPanel(g, `Deal hand ${g.handNo + 1} (boot ${chipsFmt(g.stakes ? g.stakes.next : g.settings.boot)})`);
-    return header() + top + tpSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
+    return header() + leftNote(g) + top + tpSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
   }
   function tpAction(g) {
     const h = g.hand, me = g.me;
@@ -1283,8 +1426,8 @@
       top += bjOthers(g);
     } else top = bjResult(g) + bjBetting(g);
     const tools = isHost() ? `<div class="tools">${h && h.deciding.length ? btn(`Stand for everyone still deciding (${h.deciding.length})`, 'forceStand', {}, 'ghost block', { confirm: 'Stand all unfinished hands now?' }) : ''}
-      ${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone? Chip counts are lost.' })}</div>` : '';
-    return header() + top + standings(g) + logBox(g.log) + tools;
+      ${removeTools(g)}${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone? Chip counts are lost.' })}</div>` : '';
+    return header() + leftNote(g) + top + standings(g) + logBox(g.log) + tools;
   }
   function bjOthers(g) {
     const others = g.hand.players.filter((id) => id !== state.you);
@@ -1391,12 +1534,12 @@
       const p = state.players.find((x) => x.id === id);
       const cnt = g.counts[id];
       return `<li class="${g.turn === id && g.phase !== 'over' ? 'turn' : ''} ${g.alive[id] ? '' : 'dead'}"><span class="dot ${p && p.connected ? '' : 'off'}"></span>
-        <span class="grow">${N(id)}${id === you ? ' <span class="muted">(you)</span>' : ''}<br><span class="small muted">${g.alive[id] ? `${cnt} card${cnt === 1 ? '' : 's'}` : 'out'}</span></span>
+        <span class="grow">${N(id)}${id === you ? ' <span class="muted">(you)</span>' : ''}<br><span class="small muted">${g.alive[id] ? `${cnt} card${cnt === 1 ? '' : 's'}` : g.left[id] ? 'left' : 'out'}</span></span>
         ${g.lastPlay && g.lastPlay.by === id && g.phase === 'play' ? `<span class="badge gold">played ${g.lastPlay.count}</span>` : ''}${chambers(g.pulls[id], !g.alive[id])}</li>`;
     }).join('')}</ul><p class="small muted">The dots show each revolver’s chambers, one filled per survived pull.</p></section>`;
     const tools = isHost() && g.phase !== 'over' ? `<div class="tools">${g.turn !== you ? btn(`Act for ${N(g.turn)} (if they’re away)`, 'forceResolve', {}, 'ghost block', { confirm: g.phase === 'roulette' ? 'Pull the trigger for them?' : 'Play one card for them (or call Liar if they must)?' }) : ''}
-      ${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone?' })}</div>` : '';
-    return header() + over + dead + tableBanner + news + panel + myHand + players + logBox(g.log) + tools;
+      ${removeTools(g)}${btn('End game, back to lobby', 'endGame', {}, 'ghost block', { confirm: 'End this game for everyone?' })}</div>` : '';
+    return header() + leftNote(g) + over + dead + tableBanner + news + panel + myHand + players + logBox(g.log) + tools;
   }
 
   /* ======================= HAND STRENGTH (beginner helper) ======================= */
@@ -1484,8 +1627,9 @@
     if (!session) return renderHome();
     if (session.role === 'qguest' && session.pid && !(Guest.conn && Guest.conn.open)) {
       app.innerHTML = `<div class="waiting"><h2>Disconnected from the host</h2>
-        <p class="muted">This happens when a phone locks or loses the Wi-Fi. Tap Reconnect and pair with the host again. You’ll get your seat and cards back.</p>
-        ${btn('Reconnect', 'qrejoin', {}, 'primary block big-btn')}${btn('Leave the game', 'cancel', {}, 'ghost block', { confirm: 'Leave this room?' })}</div>`;
+        <p class="muted">This happens when a phone locks, switches apps or loses the Wi-Fi. Ask the host to tap <b>Reconnect ${esc(session.name)}</b>, then scan their code. You’ll get your seat and cards back.</p>
+        ${btn('Scan the host’s code', 'qscan1', {}, 'primary block big-btn')}
+        ${btn('Pair the long way (two scans)', 'qrejoin', {}, 'ghost block')}${btn('Leave the game', 'cancel', {}, 'ghost block', { confirm: 'Leave this room?' })}</div>`;
       return;
     }
     if (!state) {
@@ -1531,11 +1675,14 @@
       case 'qhost': return doHostOffline();
       case 'qjoin': return doJoinOffline();
       case 'qrejoin': return Pair.guestStart(session.name, session.pid);
+      case 'qscan1': return Pair.guestScanOne();
       case 'pairAdd': return Pair.hostAdd();
+      case 'pairRe': return Pair.hostReconnect(JSON.parse(d.payload).target);
       case 'install': if (installEvt) { installEvt.prompt(); installEvt = null; setTimeout(render, 500); } return;
       case 'cancel': return goHome('');
       case 'toggleRole': ui.roleOpen = !ui.roleOpen; return render();
       case 'toggleLog': ui.fullLog = !ui.fullLog; return render();
+      case 'toggleRemove': e.preventDefault(); ui.removeOpen = !ui.removeOpen; return render();
       case 'toggleRules': ui.rules = !ui.rules; return render();
       case 'sel': ui.sel = d.v; return render();
       case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
@@ -1590,7 +1737,7 @@
       setSession(null);
     }
     if (session && session.role === 'qguest') {
-      if (session.pid) { Object.assign(Guest, { mode: 'qr', name: session.name, pid: session.pid, code: session.code, stopped: false }); render(); return; }
+      if (session.pid) { Object.assign(Guest, { mode: 'qr', name: session.name, pid: session.pid, code: session.code, stopped: false }); Ident.public().then((i) => { Guest.ident = i; }); render(); return; }
       setSession(null);
     }
     if (session && typeof Peer === 'undefined') { ui.homeMsg = 'Networking failed to load. Check your internet connection and reload.'; setSession(null); }
@@ -1604,5 +1751,5 @@
   })();
 
   // test hook
-  window.__lpg = { Host, Guest, Local, Pair, Codec, get state() { return state; }, get net() { return net; }, act };
+  window.__lpg = { Host, Guest, Local, Pair, Codec, Ident, get state() { return state; }, get net() { return net; }, act };
 })();

@@ -42,8 +42,9 @@ There's no server and nothing to install except the app itself. The phones conne
 **Good to know**
 
 - **Keep the host's phone awake** with the app open, because it runs the game. Set Auto‑Lock to Never while playing.
-- **A player's phone locks or drops off:** they tap **Reconnect**, the host taps **+ Player** and scans again. They get their seat and cards back.
-- **The host's app reloads:** the game is restored and players reconnect the same way.
+- **Why switching apps disconnects you:** with no server, each player's phone holds a direct link to the host's phone. iPhones and Android phones pause a web app as soon as you leave it or lock the screen, and that drops the link. Online mode reconnects by itself; without internet, it takes one scan.
+- **A player drops off (one scan):** the host taps **Reconnect ‹name›** on the banner and shows the QR code; the player taps **Scan the host's code**. They get their seat and cards back. If that ever fails, **Pair the long way** (two scans) is still there.
+- **The host's app reloads:** the game is restored and players come back the same way, one scan each.
 - **Camera won't open?** Each pairing screen has a "use text instead" option. Copy the code and send it to the other phone over Bluetooth, Nearby Share or AirDrop, then paste it in.
 - **Updates:** when a new version is published, the installed app shows “A new version of Game Night is ready” the next time it's opened with internet. Tap **Update now**.
 - **Some hotspots block phones from talking to each other** ("client isolation"). If pairing never connects, try another phone's hotspot.
@@ -106,6 +107,8 @@ iPhones can join any game, but they can't run the server.
 
 **New to poker or Teen Patti?** Each player sees a hand-strength helper on their own phone (each player can turn theirs off, and the host can turn it off for everyone): their chance to win against the players still in, a plain label (Weak / Average / Strong / Very strong), the name of their hand, Hold'em draws ("Flush draw: 9 cards complete it") and a tappable hand-rankings cheat sheet. 
 Card games use **play chips only**. Stacks carry over between hands and a chip count tracks who's up. The host can fold (or, in Blackjack, stand) for anyone who wanders off mid‑hand, and late arrivals can **Sit down** between hands.
+
+**Someone left for good?** In every game the host can open **Remove a player who left** (under the game) and take them out, so everyone else can keep playing. Players shown with a grey dot are disconnected. In Secret Hitler they count as executed (if they were Hitler, the game ends with no winner); in Mafia they count as dead; in Liar's Deck they're out; at card tables they fold and leave the table (cash game: they keep their chips and can sit back down; tournament: they take the lowest place still open). They stay in the room and can watch.
 
 ---
 

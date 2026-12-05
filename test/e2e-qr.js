@@ -48,6 +48,19 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
     await waitFor(() => ev(ph, () => !!document.getElementById('pairPaste')), 10000, ph.label + ' paste box');
     await ev(ph, (c) => { document.querySelector('#pair details').open = true; document.getElementById('pairPaste').value = c; document.querySelector('[data-pair=paste]').click(); }, code);
   }
+  /* one-scan reconnect: host taps "Reconnect <name>" → shows one code → the guest scans it */
+  async function reconnect1(host, guest, pid) {
+    await waitFor(() => ev(guest, () => !!document.querySelector('[data-act=qscan1]')), 45000, guest.label + ' reconnect screen');
+    await waitFor(() => ev(host, (p) => !!document.querySelector(`[data-act=pairRe][data-payload*="${p}"]`), pid), 30000, 'host sees ' + guest.label + ' dropped');
+    await ev(host, (p) => document.querySelector(`[data-act=pairRe][data-payload*="${p}"]`).click(), pid);
+    const code = await myCode(host);
+    assert(code.startsWith('GN1~r~'), 'one-scan reconnect code');
+    await click(guest, '[data-act=qscan1]');
+    await paste(guest, code);
+    await waitFor(async () => { const s = await st(guest); return s && s.you === pid && (await ev(guest, () => window.__lpg.Guest.conn && window.__lpg.Guest.conn.open)) && !(await ev(guest, () => !document.getElementById('pair').hidden)); }, 25000, guest.label + ' back with one scan');
+    await waitFor(() => ev(host, () => !!document.querySelector('.pairok')), 10000, 'host sees them back');
+    await click(host, '[data-pair=cancel]');
+  }
   /* one full pairing: guest shows code → host scans (paste) → host reply → guest scans (paste) */
   async function pair(host, guest, startSel) {
     await click(guest, startSel);
@@ -137,10 +150,17 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
   await waitFor(() => ev(chen, () => !!document.querySelector('[data-act=qrejoin]')), 10000, 'reconnect screen');
   await waitFor(async () => (await st(host)).players.find((p) => p.id === chenPid).connected === false, 15000, 'host sees Chen dropped');
   await host.page.screenshot({ path: 'test/shots/53-qhost-player-away.png' });
+  await chen.page.screenshot({ path: 'test/shots/54-guest-reconnect-screen.png' });
+  await reconnect1(host, chen, chenPid);
+  assert.strictEqual((await st(chen)).you, chenPid, 'same seat after reconnect');
+  assert((await st(chen)).game.me.hand, 'cards back after reconnect');
+  console.log('guest dropped and came back with ONE scan: same seat, same cards');
+  // the long way still works as a fallback
+  await chen.page.reload();
+  await waitFor(() => ev(chen, () => !!document.querySelector('[data-act=qrejoin]')), 10000, 'reconnect screen');
   await pair(host, chen, '[data-act=qrejoin]');
-  assert.strictEqual((await st(chen)).you, chenPid, 'same seat after re-pair');
-  assert((await st(chen)).game.me.hand, 'cards back after re-pair');
-  console.log('guest dropped and re-paired: same seat, same cards');
+  assert.strictEqual((await st(chen)).you, chenPid);
+  console.log('two-scan pairing still works as a fallback');
 
   if (process.env.STRESS) {
     for (let k = 0; k < Number(process.env.STRESS); k++) {
@@ -148,7 +168,7 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
       await ph.page.reload();
       await waitFor(() => ev(ph, () => !!document.querySelector('[data-act=qrejoin]')), 10000, 'reconnect screen');
       await waitFor(async () => !(await st(host)).players.find((p) => p.id === (ph.pid || '')).connected, 100).catch(() => {});
-      await pair(host, ph, '[data-act=qrejoin]');
+      await reconnect1(host, ph, (await ev(ph, () => window.__lpg.Guest.pid)));
       const hs = await ev(ph, () => window.__lpg.Guest.conn.stats);
       process.stdout.write(`re-pair ${k + 1} ok (guest sent ${hs.sent}, opened ${hs.opened})  `);
     }
@@ -159,9 +179,9 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
   await host.page.reload();
   await waitFor(async () => { const s = await st(host); return s && s.game && s.game.log.length === before; }, 10000, 'host restored');
   for (const g of phones.slice(1)) await waitFor(() => ev(g, () => !!document.querySelector('[data-act=qrejoin]')), 45000, g.label + ' notices host is gone');
-  for (const g of phones.slice(1)) await pair(host, g, '[data-act=qrejoin]');
+  for (const g of phones.slice(1)) await reconnect1(host, g, await ev(g, () => window.__lpg.Guest.pid));
   await waitFor(async () => (await st(host)).players.every((p) => p.connected), 10000, 'all back');
-  console.log('host reloaded: game restored, all 3 guests re-paired');
+  console.log('host reloaded: game restored, all 3 guests back with one scan each');
 
   // ---------- finish the game ----------
   const t0 = Date.now();

@@ -96,8 +96,20 @@ var Engine = (function () {
       case 'kick':
         needHost();
         if (a.target === pid) fail("You can't remove yourself");
-        if (running(room) && room.game.order.includes(a.target)) fail("Can't remove someone in the middle of a game");
+        if (running(room) && room.game.order.includes(a.target) && !(room.game.left || {})[a.target]) fail("Can't remove someone in the middle of a game");
         removePlayer(room, a.target); return;
+      case 'dropPlayer': { // host takes a player who walked away out of the running game; they stay in the room and can watch
+        needHost();
+        const g = room.game;
+        if (!running(room)) fail('No game is running');
+        if (a.target === pid) fail("You can't remove yourself");
+        if (!g.order.includes(a.target) || (g.left || {})[a.target]) fail('That player isn’t in this game');
+        const mod = GAMES[g.type];
+        if (!mod.remove) fail('This game can’t remove players');
+        g.left = g.left || {};
+        mod.remove(g, a.target, room);
+        return;
+      }
       case 'leave':
         if (isHost) fail('The host can’t leave — close the room instead');
         if (running(room) && room.game.order.includes(pid)) fail('Ask the host to end the game first');
@@ -162,9 +174,10 @@ var Engine = (function () {
     return g;
   }
   function shEligible(g, id) {
-    if (!g.alive[id] || id === g.president || id === g.lastChan) return false;
-    if (aliveIds(g).length > 5 && id === g.lastPres) return false;
-    return true;
+    if (!g.alive[id] || id === g.president) return false;
+    const strict = (x) => g.alive[x] && x !== g.president && x !== g.lastChan && !(aliveIds(g).length > 5 && x === g.lastPres);
+    // after players leave, term limits could leave nobody to nominate; then they're lifted
+    return strict(id) || !g.order.some(strict);
   }
   function shEnsureDeck(g) {
     if (g.deck.length < 3) {
@@ -314,6 +327,34 @@ var Engine = (function () {
     fail('Unknown action');
   }
 
+  function shRemove(g, t) {
+    g.left[t] = true; g.alive[t] = false;
+    log(g, `🚪 ${nm(g, t)} left the game. They count as executed.`);
+    const end = (why) => {
+      g.deck.unshift(...g.hand); g.hand = [];
+      g.phase = 'over'; g.winner = 'none'; g.winReason = why;
+      log(g, `🏁 ${why}`);
+    };
+    if (g.roles[t] === 'hitler') return end(`Hitler (${nm(g, t)}) left, so the game can’t go on. Nobody wins this one.`);
+    if (aliveIds(g).length < 3) return end('Too few players are left to keep playing. Nobody wins this one.');
+    const isPres = t === g.president, isChan = t === g.chancellor;
+    switch (g.phase) {
+      case 'nominate': if (isPres) shNextPresident(g); return;
+      case 'vote':
+        if (isPres) return shNextPresident(g);
+        if (isChan) { shNewRound(g); log(g, `${nm(g, g.president)} must nominate someone else.`); return; }
+        delete g.votes[t];
+        if (aliveIds(g).every((id) => id in g.votes)) shResolveVote(g);
+        return;
+      case 'pres_legislate': case 'chan_legislate': case 'veto':
+        if (!isPres && !isChan) return;
+        g.deck.unshift(...g.hand); g.hand = [];
+        log(g, 'The policies in play went back on top of the deck.');
+        return shNextPresident(g);
+      case 'power': if (isPres) { log(g, `The ${POWER_TEXT[g.power]} power is lost.`); shNextPresident(g); } return;
+    }
+  }
+
   function shView(g, pid) {
     const inGame = g.order.includes(pid), role = g.roles[pid], over = g.phase === 'over';
     const isPres = pid === g.president, isChan = pid === g.chancellor;
@@ -324,7 +365,7 @@ var Engine = (function () {
     if (g.phase === 'pres_legislate' && isPres) hand = g.hand;
     if ((g.phase === 'chan_legislate' || g.phase === 'veto') && isChan) hand = g.hand;
     return {
-      id: g.id, type: 'sh', n: g.n, phase: g.phase, order: g.order, names: g.names, alive: g.alive,
+      id: g.id, type: 'sh', n: g.n, phase: g.phase, order: g.order, names: g.names, alive: g.alive, left: g.left || {},
       lib: g.lib, fas: g.fas, tracker: g.tracker, board: g.board,
       president: g.president, chancellor: g.chancellor, lastPres: g.lastPres, lastChan: g.lastChan,
       deckCount: g.deck.length, discardCount: g.discard.length,
@@ -421,6 +462,16 @@ var Engine = (function () {
     if (g.phase === 'day') return mafiaResolveDay(g);
     fail('Nothing to resolve');
   }
+  function mafiaRemove(g, t) {
+    g.left[t] = true; g.alive[t] = false;
+    log(g, `🚪 ${nm(g, t)} left the game${g.reveal ? ` (${MAFIA_ROLE_NAME[g.roles[t]]})` : ''}.`);
+    delete g.night[t]; delete g.day[t];
+    for (const id in g.night) if (g.night[id] === t) delete g.night[id]; // they'll need to pick someone else
+    for (const id in g.day) if (g.day[id] === t) delete g.day[id];
+    if (mafiaCheckWin(g)) return;
+    if (g.phase === 'night' && aliveIds(g).every((id) => id in g.night)) mafiaResolveNight(g);
+    else if (g.phase === 'day' && aliveIds(g).every((id) => id in g.day)) mafiaResolveDay(g);
+  }
   function mafiaNightTargets(g, pid) {
     const role = g.roles[pid];
     return aliveIds(g).filter((id) => {
@@ -457,7 +508,7 @@ var Engine = (function () {
     else if (g.reveal) for (const id of g.order) if (!g.alive[id]) roles[id] = g.roles[id];
     const alive = aliveIds(g);
     return {
-      id: g.id, type: 'mafia', phase: g.phase, round: g.round, order: g.order, names: g.names, alive: g.alive,
+      id: g.id, type: 'mafia', phase: g.phase, round: g.round, order: g.order, names: g.names, alive: g.alive, left: g.left || {},
       reveal: g.reveal, lastNight: g.lastNight, lastDay: g.lastDay, winner: g.winner, winReason: g.winReason, log: g.log,
       waiting: g.phase === 'night' ? alive.filter((id) => !(id in g.night)).length : g.phase === 'day' ? alive.filter((id) => !(id in g.day)).length : 0,
       dayVotes: g.phase === 'day' ? g.day : null,
@@ -474,12 +525,12 @@ var Engine = (function () {
   }
 
   register('sh', {
-    name: 'Secret Hitler', min: 5, max: 10, defaults: {}, start: shStart, action: seatedOnly(shAction), view: shView,
+    name: 'Secret Hitler', min: 5, max: 10, defaults: {}, start: shStart, action: seatedOnly(shAction), view: shView, remove: shRemove,
   });
   register('mafia', {
     name: 'Mafia', min: 4, max: 20, defaults: { mafiaCount: 0, doctor: true, detective: true, reveal: true },
     options: { mafiaCount: [0, 1, 2, 3, 4, 5], doctor: [true, false], detective: [true, false], reveal: [true, false] },
-    start: mafiaStart, action: seatedOnly(mafiaAction), view: mafiaView, force: mafiaForce,
+    start: mafiaStart, action: seatedOnly(mafiaAction), view: mafiaView, force: mafiaForce, remove: mafiaRemove,
   });
 
   return {

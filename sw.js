@@ -2,7 +2,7 @@
  * Cache-first so it loads instantly offline (even on a hotspot with no data).
  * Every launch also checks the server (bypassing the browser's HTTP cache); if the app
  * changed, the new copy is saved and open pages are told an update is ready. */
-const CACHE = 'game-night-v2';
+const CACHE = 'game-night-v3';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-180.png'];
 
 async function notify(type) {

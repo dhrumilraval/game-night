@@ -371,3 +371,9 @@ li.turn[data-anim] { animation: glow .7s ease-out both; }
 .hint-off { padding: 6px 12px; }
 .screen { min-height: 1px; }
 @media (prefers-reduced-motion: reduce) { [data-anim], .fan span { animation: none !important; } }
+.banner.away { display: flex; flex-direction: column; gap: 8px; }
+.awaybtns { display: flex; flex-wrap: wrap; gap: 6px; }
+.removebox { margin: 4px 0 10px; padding: 10px 12px; border: 1px dashed var(--line, rgba(255,255,255,.18)); border-radius: 12px; }
+.removebox summary { cursor: pointer; font-weight: 600; }
+.removebox .awaybtns { margin-top: 8px; }
+.removebox .dot { display: inline-block; vertical-align: middle; }

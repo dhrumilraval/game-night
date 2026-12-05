@@ -164,7 +164,7 @@ var CardGames = (function (E) {
         if (g.settings.mode === 'tournament') fail('This tournament has started. You can join the next one.');
         if (g.order.length >= 10) fail('The table is full');
         const p = room.players.find((x) => x.id === pid);
-        g.order.push(pid); g.names[pid] = p.name; g.alive[pid] = true;
+        g.order.push(pid); g.names[pid] = p.name; g.alive[pid] = true; if (g.left) delete g.left[pid];
         if (!(pid in g.stacks)) { g.stacks[pid] = g.settings.stack; g.buyins[pid] = 1; }
         log(g, `🪑 ${p.name} sat down with ${g.stacks[pid]}.`); return true;
       }
@@ -181,13 +181,54 @@ var CardGames = (function (E) {
     }
     return false;
   }
+  /* Host removes a player who walked away: fold/stand them out of the current hand, then they leave the table.
+   * Cash game: they keep their chip count and can sit back down later. Tournament: they finish in the
+   * lowest place still open and their chips leave the game. */
+  function tableRemove(g, who) {
+    const h = g.hand;
+    if (g.phase === 'hand' && h && h.players.includes(who)) {
+      if (g.type === 'poker' && !h.folded[who]) {
+        h.folded[who] = true; log(g, `${nm(g, who)} folds (left the game).`);
+        if (h.turn === who) pAdvance(g, who);
+        else { const i = h.players.indexOf(h.turn); pAdvance(g, h.players[(i - 1 + h.players.length) % h.players.length]); } // keeps the turn where it is
+      } else if (g.type === 'teenpatti' && !h.packed[who]) {
+        const ss = h.sideshow;
+        if (ss && (ss.from === who || ss.to === who)) { h.sideshow = null; log(g, '🙅 The side show is off.'); }
+        h.packed[who] = true; log(g, `${nm(g, who)} packs (left the game).`);
+        tAdvance(g, h.turn === who ? who : ss && ss.to === who ? ss.from : null);
+      } else if (g.type === 'blackjack') {
+        for (const x of h.hands[who]) x.done = true;
+        log(g, `${nm(g, who)} stands (left the game).`);
+        bjCheckDone(g);
+      }
+    }
+    const tourney = g.settings.mode === 'tournament';
+    if (tourney) {
+      g.places = g.places || {};
+      if (!g.places[who] && g.stacks[who] > 0) g.places[who] = g.order.filter((id) => g.stacks[id] > 0 && !g.places[id]).length;
+    }
+    g.order = g.order.filter((id) => id !== who);
+    g.left = g.left || {}; g.left[who] = true;
+    if (g.bets) { delete g.bets[who]; delete g.skips[who]; }
+    if (g.dealer === who) g.dealer = g.order[0] || null;
+    log(g, tourney ? `🚪 ${nm(g, who)} left the tournament (${ordinal(g.places[who] || 0)} place).` : `🚪 ${nm(g, who)} left the table with ${g.stacks[who]}.`);
+    if (tourney && g.phase === 'between') {
+      const alive = g.order.filter((id) => g.stacks[id] > 0);
+      if (alive.length === 1) {
+        g.places[alive[0]] = 1; g.winner = alive[0]; g.phase = 'over';
+        g.winReason = `${nm(g, alive[0])} is the last player left in the tournament.`;
+        log(g, `🏆 ${nm(g, alive[0])} wins the tournament!`);
+      }
+    }
+    if (g.type === 'blackjack') bjMaybeStart(g);
+  }
   const isOut = (g, id) => (g.type === 'poker' ? g.hand.folded[id] : g.type === 'teenpatti' ? g.hand.packed[id] : false);
   function tableView(g, pid) {
     return {
       id: g.id, type: g.type, phase: g.phase, order: g.order, names: g.names, alive: g.alive,
       stacks: g.stacks, buyins: g.buyins, settings: g.settings, dealer: g.dealer, handNo: g.handNo,
       lastResult: g.lastResult, log: g.log, seated: g.order.includes(pid),
-      places: g.places || {}, winner: g.winner || null, winReason: g.winReason || '',
+      places: g.places || {}, winner: g.winner || null, winReason: g.winReason || '', left: g.left || {},
       board: Object.keys(g.stacks).map((id) => ({ id, stack: g.stacks[id], net: g.stacks[id] - g.buyins[id] * g.settings.stack, seated: g.order.includes(id) }))
         .sort((a, b) => b.net - a.net),
     };
@@ -409,6 +450,7 @@ var CardGames = (function (E) {
     return v;
   }
   E.register('poker', {
+    remove: tableRemove,
     name: 'Texas Hold’em', min: 2, max: 10,
     defaults: { mode: 'tournament', stack: 1000, blinds: '10/20', levelHands: 8, rebuy: true, hints: true },
     options: { mode: ['tournament', 'cash'], stack: [500, 1000, 2000, 5000], blinds: Object.keys(BLINDS), levelHands: [5, 8, 10, 15], rebuy: [true, false], hints: [true, false] },
@@ -596,6 +638,7 @@ var CardGames = (function (E) {
     return v;
   }
   E.register('teenpatti', {
+    remove: tableRemove,
     name: 'Teen Patti', min: 2, max: 10,
     defaults: { mode: 'tournament', stack: 1000, boot: 10, levelHands: 8, potLimit: 100, rebuy: true, hints: true },
     options: { mode: ['tournament', 'cash'], stack: [500, 1000, 2000, 5000], boot: [5, 10, 20, 50], levelHands: [5, 8, 10, 15], potLimit: [0, 50, 100, 200, 500], rebuy: [true, false], hints: [true, false] },
@@ -801,6 +844,7 @@ var CardGames = (function (E) {
     return v;
   }
   E.register('blackjack', {
+    remove: tableRemove,
     name: 'Blackjack', min: 1, max: 7,
     defaults: { stack: 1000, minBet: 10, decks: 6, h17: false, rebuy: true },
     options: { stack: [500, 1000, 2000, 5000], minBet: [5, 10, 25, 50, 100], decks: [1, 2, 4, 6, 8], h17: [false, true], rebuy: [true, false] },

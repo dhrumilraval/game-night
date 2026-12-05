@@ -47,6 +47,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   for (let game = 0; game < 2; game++) {
     await tap(host, '[data-act=start]');
     await waitFor(async () => { for (const p of phones) { const s = await st(p); if (!s.game || s.game.type !== 'liars' || s.game.phase === 'over') return false; } return true; }, 10000, 'liars started');
+    if (game === 1) { // Dev walks away; the host takes him out of the game from the host tools
+      const dev = phones.pop();
+      await dev.page.close();
+      await waitFor(async () => !(await st(host)).players.find((p) => p.name === 'Dev').connected, 15000, 'Dev shown as disconnected');
+      await tap(host, '.removebox summary');
+      await waitFor(() => host.page.evaluate(() => !!document.querySelector('.removebox[open] [data-act=dropPlayer]')), 5000, 'remove list');
+      await host.page.screenshot({ path: 'test/shots/45-host-remove-player.png', fullPage: true });
+      const devId = (await st(host)).players.find((p) => p.name === 'Dev').id;
+      assert(await tap(host, `.removebox [data-act=dropPlayer][data-payload*="${devId}"]`), 'tap remove Dev');
+      await waitFor(async () => { const g = (await st(phones[1])).game; return g.left && g.left[devId] && !g.alive[devId]; }, 8000, 'Dev removed on every phone');
+      console.log('Host removed Dev (walked away) mid-game; the other 3 carry on');
+    }
     const t0 = Date.now();
     while (true) {
       const g = (await st(host)).game;
