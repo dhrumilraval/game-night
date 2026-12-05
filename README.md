@@ -2,16 +2,16 @@
 
 **Secret Hitler · Mafia · Texas Hold’em · Teen Patti · Blackjack · Liar’s Deck**, played on the phones in the room. One person creates a room and everyone else scans a QR code. There's no app to install.
 
-It works two ways:
+It works three ways:
 
-| | **Online mode** | **Offline mode** |
-|---|---|---|
-| Where it runs | The browser, from GitHub Pages | A small server on a laptop or an Android phone |
-| Internet | Needed to connect (phones then talk directly) | **Not needed.** Everyone joins one Wi‑Fi or hotspot |
-| Who keeps the game | The host's phone, which has to stay open | The server, so every phone can lock its screen |
-| Setup | Open the link | `node server.js` |
+| | **Online** | **No internet, phones only** | **No internet, with a server** |
+|---|---|---|---|
+| Needs | Internet on every phone | One Wi‑Fi or hotspot (no data) | A laptop or Android phone running `node server.js` |
+| How phones join | Scan the room's QR code | Each player pairs with the host by scanning QR codes | Open the server's address |
+| Who keeps the game | The host's phone (keep it open) | The host's phone (keep it open) | The server (phones can lock) |
+| Works on | Any phone | Any phone, including an iPhone host | Any phone; the server needs a laptop or Android |
 
-The same `index.html` is used for both and detects which mode it's in.
+The same `index.html` is used for all three.
 
 ---
 
@@ -25,7 +25,31 @@ Open **https://dhrumilraval.github.io/game-night/** on any phone.
 
 ---
 
-## Offline mode (no internet)
+## No internet, phones only (QR pairing)
+
+There's no server and nothing to install except the app itself. The phones connect directly over a hotspot.
+
+**Before you go offline, on every phone:** open https://dhrumilraval.github.io/game-night/ once and add it to the home screen. On iPhone, tap Share → **Add to Home Screen**; on Android, open the Chrome menu → **Install app** or **Add to Home screen**. It then opens with no internet.
+
+**At the table:**
+
+1. Turn on any phone's **hotspot** (mobile data can be off) and put every phone on it, or use any shared Wi‑Fi.
+2. **Host:** open Game Night, type your name, and tap **Host without internet**.
+3. **Each player:** open Game Night, type their name, and tap **Join without internet**. A QR code appears.
+4. **Host:** tap **Add a player** and scan that code. A reply QR appears.
+5. **Player:** tap **Next: scan the host's reply** and scan it. They're in. Repeat for each player.
+
+**Good to know**
+
+- **Keep the host's phone awake** with the app open, because it runs the game. Set Auto‑Lock to Never while playing.
+- **A player's phone locks or drops off:** they tap **Reconnect**, the host taps **+ Player** and scans again. They get their seat and cards back.
+- **The host's app reloads:** the game is restored and players reconnect the same way.
+- **Camera won't open?** Each pairing screen has a "use text instead" option. Copy the code and send it to the other phone over Bluetooth, Nearby Share or AirDrop, then paste it in.
+- **Some hotspots block phones from talking to each other** ("client isolation"). If pairing never connects, try another phone's hotspot.
+
+---
+
+## No internet, with a server
 
 One device runs the server and every phone joins its Wi‑Fi or hotspot.
 
@@ -91,7 +115,8 @@ server.js         offline server: zero dependencies, runs the same engine
 src/engine.js     rooms + Secret Hitler + Mafia (pure logic, works in browser and Node)
 src/cards.js      Texas Hold'em, Teen Patti and Blackjack (hand evaluators, betting, side pots, dealer)
 src/liars.js      Liar's Deck (bluffing + revolver roulette)
-src/app.js        UI and networking (PeerJS online / server-sent events offline)
+src/app.js        UI and networking (PeerJS online, QR-paired WebRTC offline, server-sent events with server.js)
+sw.js, manifest.webmanifest, icon-*.png   installable app that opens offline
 src/style.css
 build.js          inlines everything into index.html
 test/             rule fuzz tests and multi-phone browser tests
@@ -101,7 +126,7 @@ test/             rule fuzz tests and multi-phone browser tests
 npm install           # only for building and testing
 npm run build         # regenerate index.html after editing src/
 npm test              # rule fuzzing: ~9k games, ~15k poker/teen patti hands, ~8k blackjack rounds
-npm run test:offline  # 6 headless phones, internet blocked, server restart mid-game
+npm run test:offline  # headless phones with the internet blocked: server mode, and QR pairing with no server
 ```
 
 Online mode uses [PeerJS](https://peerjs.com) (MIT) for WebRTC. Its free public server is only used for the initial handshake. QR codes come from [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) (MIT).

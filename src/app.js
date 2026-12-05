@@ -38,10 +38,11 @@
 
   /* ======================= HOST ======================= */
   const Host = {
-    room: null, peer: null, conns: new Set(), retrying: false, fresh: false,
+    room: null, peer: null, conns: new Set(), retrying: false, fresh: false, mode: 'p2p',
     start(room, fresh) { this.room = room; this.fresh = !!fresh; this.save(); this.local(); this.open(); },
     save() { store.set('lpg-host-room', this.room); },
     open() {
+      if (this.mode === 'qr') { this.fresh = false; net.status = 'online'; net.msg = ''; return this.broadcast(); }
       net.status = 'connecting'; render();
       const peer = new Peer(PREFIX + this.room.code, PEER_OPTS);
       this.peer = peer;
@@ -133,7 +134,7 @@
     },
     local() { state = Engine.view(this.room, this.room.hostId, (id) => this.isConnected(id)); render(); },
     close() {
-      for (const c of this.conns) { try { c.send({ t: 'closed' }); } catch (e) {} }
+      for (const c of this.conns) { try { c.send({ t: 'closed' }); } catch (e) {} if (this.mode === 'qr') setTimeout(() => { try { c.close(); } catch (e) {} }, 300); }
       const p = this.peer;
       setTimeout(() => { try { p && p.destroy(); } catch (e) {} }, 300);
       this.peer = null; this.room = null; this.conns.clear();
@@ -143,8 +144,20 @@
 
   /* ======================= GUEST ======================= */
   const Guest = {
-    peer: null, conn: null, code: null, pid: null, name: null, tries: 0, timer: null, stopped: true,
+    peer: null, conn: null, code: null, pid: null, name: null, tries: 0, timer: null, stopped: true, mode: 'p2p',
     pending: new Map(), seq: 0,
+    attachConn(conn) { // QR mode: a direct data channel made by Pair
+      if (this.conn && this.conn !== conn) { try { this.conn.close(); } catch (e) {} }
+      this.conn = conn; this.welcomed = false;
+      // say hello as soon as the channel opens, and keep repeating until the host answers
+      // (covers a channel that opened before we started listening, or a hello lost on a flaky hotspot)
+      const hello = () => { if (this.conn === conn && conn.open && !this.welcomed) conn.send({ t: 'hello', pid: this.pid, name: this.name }); };
+      conn.on('open', hello);
+      hello();
+      const iv = setInterval(() => { if (this.conn !== conn || conn.closedFlag || this.welcomed) clearInterval(iv); else hello(); }, 1500);
+      conn.on('data', (m) => { if (this.conn === conn) this.onMsg(m); });
+      conn.on('close', () => { if (this.conn !== conn || this.stopped) return; net.status = 'reconnecting'; render(); });
+    },
     start(code, name, pid) { Object.assign(this, { code, name, pid, stopped: false, tries: 0 }); this.connect(); },
     connect() {
       if (this.stopped) return;
@@ -190,8 +203,10 @@
       if (!m || typeof m !== 'object') return;
       switch (m.t) {
         case 'welcome':
+          this.welcomed = true;
           this.pid = m.pid; net.status = 'online'; net.msg = '';
-          setSession({ role: 'guest', code: this.code, pid: m.pid, name: this.name });
+          setSession({ role: this.mode === 'qr' ? 'qguest' : 'guest', code: this.code, pid: m.pid, name: this.name });
+          if (this.mode === 'qr') { Pair.close(); render(); }
           break;
         case 'state': state = m.s; net.status = 'online'; net.msg = ''; render(); break;
         case 'ack': { const cb = this.pending.get(m.id); if (cb) { this.pending.delete(m.id); cb(m.error); } break; }
@@ -212,6 +227,7 @@
     stop() {
       this.stopped = true; clearTimeout(this.timer); this.timer = null;
       try { this.peer && this.peer.destroy(); } catch (e) {}
+      if (this.mode === 'qr' && this.conn) { try { this.conn.close(); } catch (e) {} }
       this.peer = null; this.conn = null;
     },
   };
@@ -261,9 +277,256 @@
     stop() { this.stopped = true; clearTimeout(this.timer); if (this.es) this.es.close(); this.es = null; },
   };
 
+  /* ======================= QR PAIRING (no server, no internet) =======================
+   * Phones connect directly over Wi-Fi/hotspot with WebRTC. Instead of a signaling server,
+   * the guest shows a QR code (its connection offer), the host scans it and shows a reply,
+   * and the guest scans that. The codes are compacted so they fit an easy-to-scan QR. */
+  const RTC_CONF = { iceServers: [] };
+  const Codec = {
+    encode(sdp, kind, extra) {
+      const L = sdp.split(/\r?\n/);
+      const get = (p) => ((L.find((l) => l.startsWith(p)) || '').slice(p.length)).trim();
+      const [alg, hex] = get('a=fingerprint:').split(' ');
+      if (!/sha-256/i.test(alg || '')) throw new Error('Unsupported browser (fingerprint)');
+      const bytes = hex.split(':').map((h) => parseInt(h, 16));
+      const fp = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const setup = { actpass: 'x', active: 'a', passive: 'p' }[get('a=setup:')] || 'x';
+      const cands = L.filter((l) => l.startsWith('a=candidate:')).map((l) => l.slice(12).split(' '))
+        .filter((c) => c[1] === '1' && c[2].toLowerCase() === 'udp')
+        .map((c) => `${c[4]},${c[5]},${(c[7] || 'host')[0]}`);
+      if (!cands.length) throw new Error('No network found. Connect to the Wi-Fi or hotspot first.');
+      return ['GN1', kind, extra || '', get('a=ice-ufrag:'), get('a=ice-pwd:'), fp, setup, cands.join(';')].join('~');
+    },
+    decode(str) {
+      const p = String(str || '').trim().split('~');
+      if (p.length !== 8 || p[0] !== 'GN1') throw new Error('That isn’t a Game Night code');
+      const [, kind, extra, ufrag, pwd, fp, setup, cands] = p;
+      const b = atob(fp.replace(/-/g, '+').replace(/_/g, '/'));
+      const hex = [...b].map((c) => c.charCodeAt(0).toString(16).padStart(2, '0').toUpperCase()).join(':');
+      const TYPE = { h: 'host', s: 'srflx', r: 'relay', p: 'prflx' };
+      const PRIO = { h: 2122260223, s: 1686052607, r: 41885439, p: 1845501695 };
+      const candLines = cands.split(';').filter(Boolean).map((c, i) => {
+        const [ip, port, t] = c.split(',');
+        return `a=candidate:${i + 1} 1 udp ${PRIO[t] - i} ${ip} ${port} typ ${TYPE[t] || 'host'}${t === 's' || t === 'r' ? ' raddr 0.0.0.0 rport 0' : ''}`;
+      });
+      const sdp = ['v=0', `o=- ${Date.now()}${Math.floor(Math.random() * 1e6)} 2 IN IP4 127.0.0.1`, 's=-', 't=0 0', 'a=group:BUNDLE 0', 'a=msid-semantic: WMS',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0', ...candLines, 'a=end-of-candidates',
+        `a=ice-ufrag:${ufrag}`, `a=ice-pwd:${pwd}`, `a=fingerprint:sha-256 ${hex}`,
+        `a=setup:${{ x: 'actpass', a: 'active', p: 'passive' }[setup]}`, 'a=mid:0', 'a=sctp-port:5000', 'a=max-message-size:262144', ''].join('\r\n');
+      return { kind, extra, sdp };
+    },
+  };
+  function gathered(pc) {
+    return new Promise((res) => {
+      if (pc.iceGatheringState === 'complete') return res();
+      const t = setTimeout(res, 3000);
+      pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } });
+    });
+  }
+  /* Wrap an RTCDataChannel so the host/guest code can treat it like a PeerJS connection. */
+  function dcConn(pc, dc) {
+    const ev = { data: [], close: [], error: [], open: [] };
+    const conn = {
+      pc, dc, pid: null, closedFlag: false, stats: { sent: 0, recv: 0, opened: 0 },
+      get open() { return dc.readyState === 'open'; },
+      send(o) { if (dc.readyState === 'open') { dc.send(JSON.stringify(o)); conn.stats.sent++; } },
+      on(e, f) { (ev[e] = ev[e] || []).push(f); return conn; },
+      close() { try { dc.close(); } catch (e) {} try { pc.close(); } catch (e) {} fireClose(); },
+    };
+    const fireClose = () => { if (conn.closedFlag) return; conn.closedFlag = true; ev.close.forEach((f) => f()); };
+    dc.onopen = () => { conn.stats.opened++; ev.open.forEach((f) => f()); };
+    dc.onmessage = (m) => { conn.stats.recv++; let o; try { o = JSON.parse(m.data); } catch (e) { return; } ev.data.forEach((f) => f(o)); };
+    dc.onclose = fireClose;
+    pc.addEventListener('connectionstatechange', () => { if (pc.connectionState === 'failed' || pc.connectionState === 'closed') fireClose(); });
+    return conn;
+  }
+  const Cam = {
+    stream: null,
+    async get() {
+      if (this.stream && this.stream.active) return this.stream;
+      this.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+      return this.stream;
+    },
+    stop() { if (this.stream) this.stream.getTracks().forEach((t) => t.stop()); this.stream = null; },
+  };
+  async function scanInto(video, onText) {
+    const stream = await Cam.get();
+    video.srcObject = stream; video.muted = true; video.setAttribute('playsinline', '');
+    try { await video.play(); } catch (e) {}
+    let det = null;
+    try { if ('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) det = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) {}
+    const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let stopped = false;
+    const tick = async () => {
+      if (stopped) return;
+      if (video.readyState >= 2 && video.videoWidth) {
+        let text = null;
+        if (det) { try { const r = await det.detect(video); if (r[0]) text = r[0].rawValue; } catch (e) { det = null; } }
+        if (!text && window.jsQR) {
+          const w = Math.min(720, video.videoWidth), h = Math.round(video.videoHeight * w / video.videoWidth);
+          canvas.width = w; canvas.height = h; ctx.drawImage(video, 0, 0, w, h);
+          const r = jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'attemptBoth' });
+          if (r) text = r.data;
+        }
+        if (text && text.startsWith('GN1~')) { stopped = true; try { navigator.vibrate && navigator.vibrate(60); } catch (e) {} onText(text); return; }
+      }
+      setTimeout(tick, 110);
+    };
+    tick();
+    return () => { stopped = true; };
+  }
+
+  const Pair = {
+    el: null, stopScan: null, pending: null, poll: null,
+    canPair() { return !LOCAL && 'RTCPeerConnection' in window; },
+    show(html) {
+      this.el = this.el || document.getElementById('pair');
+      this.el.innerHTML = `<div class="pairbox">${html}</div>`;
+      this.el.hidden = false; document.body.classList.add('pairing');
+    },
+    close() {
+      if (this.stopScan) this.stopScan(); this.stopScan = null;
+      clearInterval(this.poll); this.poll = null;
+      if (this.el) { this.el.hidden = true; this.el.innerHTML = ''; }
+      document.body.classList.remove('pairing');
+      Cam.stop();
+    },
+    qr(text) { const q = qrcode(0, 'L'); q.addData(text); q.make(); return `<div class="pairqr">${q.createSvgTag({ cellSize: 6, margin: 3, scalable: true })}</div>`; },
+    textFallback(code, pasteLabel) {
+      return `<details class="pairtext"><summary>Camera not working? Use text instead</summary>
+        ${code ? `<label>Your code (copy and send it to the other phone)</label><textarea readonly id="pairMine" rows="3">${esc(code)}</textarea>
+        <button class="ghost block" data-pair="copy">Copy my code</button>` : ''}
+        ${pasteLabel ? `<label>${pasteLabel}</label><textarea id="pairPaste" rows="3" placeholder="GN1~…"></textarea><button class="block" data-pair="paste">Use this code</button>` : ''}</details>`;
+    },
+    async scanStep(title, sub, onText) {
+      this.show(`<div class="eyebrow">${sub}</div><h2>${title}</h2>
+        <div class="scanwrap"><video id="pairVideo" playsinline muted></video><div class="scanframe"></div></div>
+        <p class="small muted" id="pairMsg">Hold the other phone’s QR code inside the frame.</p>
+        ${this.textFallback(null, 'Paste their code')}
+        <button class="ghost block" data-pair="cancel">Cancel</button>`);
+      this.onPaste = onText;
+      try { this.stopScan = await scanInto(document.getElementById('pairVideo'), onText); }
+      catch (e) {
+        const m = document.getElementById('pairMsg');
+        if (m) m.innerHTML = '<span class="warn">Couldn’t open the camera. Allow camera access for this site in your browser settings, or use the text option below.</span>';
+        const d = this.el.querySelector('details'); if (d) d.open = true;
+      }
+    },
+
+    /* ---------- guest: join without internet ---------- */
+    async guestStart(name, pid) {
+      Guest.stop();
+      Object.assign(Guest, { mode: 'qr', name, pid: pid || null, stopped: false, conn: null });
+      this.show('<div class="waiting"><div class="spinner"></div><h2>Getting ready…</h2><p class="muted">Allow the camera if asked. You’ll need it to scan the host’s code.</p></div>');
+      try { await Cam.get(); } catch (e) { /* text fallback still works */ }
+      let pc, dc, code;
+      try {
+        pc = new RTCPeerConnection(RTC_CONF);
+        dc = pc.createDataChannel('gn', { negotiated: true, id: 0 });
+        await pc.setLocalDescription(await pc.createOffer());
+        await gathered(pc);
+        code = Codec.encode(pc.localDescription.sdp, 'o', '');
+      } catch (e) {
+        return this.show(`<h2>Can’t start pairing</h2><p class="warn">${esc(e.message)}</p>${'<button class="block" data-pair="retry">Try again</button><button class="ghost block" data-pair="cancel">Cancel</button>'}`);
+      }
+      this.pending = { pc, dc, code };
+      this.guestShowCode();
+    },
+    guestShowCode() {
+      const { code } = this.pending;
+      this.show(`<div class="eyebrow">Step 1 of 2</div><h2>Show this to the host</h2>
+        <p class="small muted">The host taps <b>Add a player</b> and scans this code.</p>${this.qr(code)}
+        <button class="primary block big-btn" data-pair="gscan">Next: scan the host’s reply</button>
+        ${this.textFallback(code, null)}<button class="ghost block" data-pair="cancel">Cancel</button>`);
+    },
+    async guestScan() {
+      if (this.stopScan) this.stopScan();
+      await this.scanStep('Scan the host’s reply', 'Step 2 of 2', (t) => this.guestAccept(t));
+    },
+    async guestAccept(text) {
+      if (this.stopScan) this.stopScan(); this.stopScan = null;
+      const p = this.pending;
+      let d;
+      try { d = Codec.decode(text); if (d.kind !== 'a') throw new Error('That’s a player’s code. Scan the code on the host’s phone.'); }
+      catch (e) { toast(e.message); return this.guestScan(); }
+      this.show('<div class="waiting"><div class="spinner"></div><h2>Connecting…</h2><p class="muted">Both phones must be on the same Wi-Fi or hotspot.</p></div>');
+      try { await p.pc.setRemoteDescription({ type: 'answer', sdp: d.sdp }); }
+      catch (e) { return this.show(`<h2>That code didn’t work</h2><p class="warn">${esc(e.message)}</p><button class="block" data-pair="retry">Start over</button><button class="ghost block" data-pair="cancel">Cancel</button>`); }
+      Guest.code = d.extra;
+      const conn = dcConn(p.pc, p.dc);
+      Guest.attachConn(conn);
+      const t = setTimeout(() => {
+        if (!conn.open) this.show(`<h2>Couldn’t connect</h2><p class="muted">Make sure both phones are on the same Wi-Fi or hotspot, then try again.</p>
+          <button class="primary block" data-pair="retry">Try again</button><button class="ghost block" data-pair="cancel">Cancel</button>`);
+      }, 20000);
+      conn.on('open', () => clearTimeout(t));
+    },
+
+    /* ---------- host: add or reconnect a player ---------- */
+    async hostAdd() {
+      await this.scanStep('Scan the player’s code', 'Add a player', (t) => this.hostAnswer(t));
+    },
+    async hostAnswer(text) {
+      if (this.stopScan) this.stopScan(); this.stopScan = null;
+      let d;
+      try { d = Codec.decode(text); if (d.kind !== 'o') throw new Error('That’s a host reply. Scan the code on the player’s phone.'); }
+      catch (e) { toast(e.message); return this.hostAdd(); }
+      this.show('<div class="waiting"><div class="spinner"></div><h2>Making a reply code…</h2></div>');
+      let code, conn;
+      try {
+        const pc = new RTCPeerConnection(RTC_CONF);
+        const dc = pc.createDataChannel('gn', { negotiated: true, id: 0 });
+        await pc.setRemoteDescription({ type: 'offer', sdp: d.sdp });
+        await pc.setLocalDescription(await pc.createAnswer());
+        await gathered(pc);
+        code = Codec.encode(pc.localDescription.sdp, 'a', Host.room.code);
+        conn = dcConn(pc, dc);
+        Host.onConn(conn);
+        setTimeout(() => { if (!conn.open && !conn.pid) conn.close(); }, 120000); // abandoned pairing
+      } catch (e) {
+        return this.show(`<h2>That code didn’t work</h2><p class="warn">${esc(e.message)}</p><button class="block" data-pair="hadd">Scan again</button><button class="ghost block" data-pair="cancel">Close</button>`);
+      }
+      this.show(`<div class="eyebrow">Almost there</div><h2>Let them scan this</h2>${this.qr(code)}
+        <p class="center" id="pairStatus"><span class="muted">Waiting for them to scan…</span></p>
+        ${this.textFallback(code, null)}<button class="ghost block" data-pair="cancel">Close</button>`);
+      clearInterval(this.poll);
+      this.poll = setInterval(() => {
+        if (conn.pid && conn.open) {
+          clearInterval(this.poll); this.poll = null;
+          const nm = (Host.room.players.find((p) => p.id === conn.pid) || {}).name || 'Player';
+          this.show(`<div class="pairok">✓</div><h2 class="center">${esc(nm)} is connected</h2>
+            <button class="primary block big-btn" data-pair="hadd">Add another player</button><button class="block" data-pair="cancel">Done</button>`);
+        } else if (conn.closedFlag) {
+          clearInterval(this.poll); this.poll = null;
+          const st = document.getElementById('pairStatus'); if (st) st.innerHTML = '<span class="warn">Connection failed. Check both phones are on the same Wi-Fi or hotspot.</span>';
+        }
+      }, 400);
+    },
+  };
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-pair]');
+    if (!b) return;
+    e.stopPropagation();
+    switch (b.dataset.pair) {
+      case 'cancel':
+        Pair.close();
+        if (session && session.role === 'qguest' && !(Guest.conn && Guest.conn.open)) { if (!session.pid) goHome(''); else render(); }
+        return;
+      case 'gscan': return Pair.guestScan();
+      case 'retry': return Pair.guestStart(Guest.name, Guest.pid);
+      case 'hadd': return Pair.hostAdd();
+      case 'copy': {
+        const t = document.getElementById('pairMine');
+        try { await navigator.clipboard.writeText(t.value); toast('Code copied'); } catch (er) { t.select(); toast('Select the text and copy it'); }
+        return;
+      }
+      case 'paste': { const v = (document.getElementById('pairPaste') || {}).value; if (v && Pair.onPaste) Pair.onPaste(v.trim()); return; }
+    }
+  }, true);
+
   function goHome(msg) {
-    Guest.stop(); Local.stop();
-    if (session && session.role === 'host') Host.close();
+    Guest.stop(); Local.stop(); Pair.close();
+    if (session && (session.role === 'host' || session.role === 'qhost')) Host.close();
     setSession(null); state = null; ui.homeMsg = msg || ''; net.status = 'idle'; net.msg = '';
     history.replaceState(null, '', location.href.split('#')[0]);
     render();
@@ -271,9 +534,16 @@
 
   async function act(type, payload) {
     const a = Object.assign({ type }, payload || {});
-    const err = session.role === 'host' ? Host.apply(session.pid, a) : session.role === 'local' ? await Local.send(a) : await Guest.send(a);
+    const err = session.role === 'host' || session.role === 'qhost' ? Host.apply(session.pid, a) : session.role === 'local' ? await Local.send(a) : await Guest.send(a);
     if (err) toast(err);
     return err;
+  }
+
+  /* ======================= installable / offline app ======================= */
+  let installEvt = null;
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; if (!session) render(); });
+  if ('serviceWorker' in navigator && window.isSecureContext && !LOCAL) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
   }
 
   /* ======================= keep screen awake ======================= */
@@ -290,7 +560,7 @@
     if (session.role === 'host' && Host.peer && Host.peer.disconnected && !Host.peer.destroyed) { try { Host.peer.reconnect(); } catch (e) { Host.retry(500); } }
   });
   window.addEventListener('beforeunload', (e) => {
-    if (session && session.role === 'host' && Host.room && Host.room.players.length > 1) { e.preventDefault(); e.returnValue = ''; }
+    if (session && (session.role === 'host' || session.role === 'qhost') && Host.room && Host.room.players.length > 1) { e.preventDefault(); e.returnValue = ''; }
   });
 
   /* ======================= helpers for views ======================= */
@@ -319,9 +589,12 @@
     const title = g ? Engine.GAMES[g.type].name : 'Lobby';
     const me = state.players.find((p) => p.id === state.you);
     const label = { online: 'Connected', connecting: 'Connecting', reconnecting: 'Reconnecting', idle: '' }[net.status];
-    return `<header class="top"><div><span class="brand">${title}</span><span class="sub">Room ${esc(state.code)} · ${esc(me ? me.name : '')}</span></div>` +
-      `<span class="net ${net.status}">${label}</span></header>` +
-      (net.status !== 'online' && net.msg ? `<div class="banner">${esc(net.msg)}</div>` : '');
+    const qh = session && session.role === 'qhost';
+    const away = qh ? state.players.filter((p) => !p.connected).length : 0;
+    return `<header class="top"><div><span class="brand">${title}</span><span class="sub">Room ${esc(state.code)} · ${esc(me ? me.name : '')}${session && session.role.startsWith('q') ? ' · no internet' : ''}</span></div>` +
+      (qh ? `<button class="mini addp" data-act="pairAdd">+ Player</button>` : `<span class="net ${net.status}">${label}</span>`) + '</header>' +
+      (net.status !== 'online' && net.msg ? `<div class="banner">${esc(net.msg)}</div>` : '') +
+      (away ? `<div class="banner">${away} player${away > 1 ? 's are' : ' is'} disconnected. On their phone they tap <b>Reconnect</b>; then you tap <b>+ Player</b> and scan. ${btn('Reconnect a player', 'pairAdd', {}, 'mini')}</div>` : '');
   }
   function logBox(log) {
     const items = log.slice().reverse();
@@ -380,7 +653,20 @@
         <p class="muted small">${LOCAL ? 'The game runs on the server, so phones can lock their screens safely.' : 'Your phone runs the game, so keep this page open with the screen on.'}</p>
         <button class="${code ? '' : 'primary'} block" data-act="host">Create a room</button>
       </section>
+      ${Pair.canPair() ? `<section class="card offline-card">
+        <h2>No internet?</h2>
+        <p class="small muted">Put every phone on one Wi-Fi or hotspot (it doesn’t need data). Phones pair by scanning each other’s QR codes.</p>
+        <div class="row">${btn('Host without internet', 'qhost', {}, '')}${btn('Join without internet', 'qjoin', {}, '')}</div>
+        ${installHint()}
+      </section>` : ''}
       <p class="foot">Secret Hitler is by Goat, Wolf &amp; Cabbage, CC BY-NC-SA 4.0. This is a fan-made helper for personal play.</p>`;
+  }
+  const standalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  function installHint() {
+    if (standalone() || !window.isSecureContext) return '';
+    if (installEvt) return `${btn('Install Game Night on this phone', 'install', {}, 'ghost block')}<p class="small muted">Then it opens without internet.</p>`;
+    const ios = /iP(hone|ad|od)/.test(navigator.userAgent);
+    return `<p class="small muted tip"><b>Before you go offline:</b> ${ios ? 'tap Share, then <b>Add to Home Screen</b>' : 'open the browser menu (⋮), then <b>Add to Home screen</b> or <b>Install app</b>'}, so Game Night opens without internet.</p>`;
   }
   function readName() {
     const el = document.getElementById('name');
@@ -425,6 +711,22 @@
     keepAwake();
   }
 
+  function doHostOffline() {
+    const name = readName(); if (!name) return;
+    const room = Engine.newRoom(null, name);
+    setSession({ role: 'qhost', code: room.code, pid: room.hostId, name });
+    ui.homeMsg = '';
+    Host.mode = 'qr'; Host.start(room, true);
+    keepAwake();
+  }
+  function doJoinOffline() {
+    const name = readName(); if (!name) return;
+    setSession({ role: 'qguest', code: null, pid: null, name });
+    ui.homeMsg = ''; state = null;
+    Pair.guestStart(name, null);
+    keepAwake();
+  }
+
   /* ======================= LOBBY ======================= */
   function lobby() {
     const s = state, host = isHost(), n = s.players.length;
@@ -435,14 +737,21 @@
     const need = [mod.min, mod.max];
     const ok = n >= need[0] && n <= need[1];
     const gameOpt = (k, t, d, kind) => `<button class="opt ${kind} ${s.gameType === k ? 'sel' : ''}" ${host ? `data-act="setGame" data-payload="${esc(JSON.stringify({ game: k }))}"` : 'disabled'}><b>${t}</b><span>${d}</span></button>`;
+    const offline = session.role === 'qhost' || session.role === 'qguest';
+    const invite = offline
+      ? (host ? `<section class="card"><h2>Add players (no internet)</h2>
+          <p class="small muted">Everyone connects to the same Wi-Fi or hotspot. Each player opens Game Night and taps <b>Join without internet</b>, then shows you a code. Tap below and scan it.</p>
+          ${btn('Add a player', 'pairAdd', {}, 'primary block big-btn')}</section>`
+        : `<section class="card"><p class="small muted">Room <b>${esc(s.code)}</b>, connected directly to the host’s phone. New players pair with the host.</p></section>`)
+      : null;
     return `${header()}
-      <section class="card invite">
+      ${invite || `<section class="card invite">
         <div class="qr">${qr}</div>
         <div><div class="eyebrow">Room code</div><div class="code">${esc(s.code)}</div>
         <p class="small muted">Scan the code with a phone camera, or open this page and type the room code.</p>
         ${LOCAL && /^(localhost|127\.)/.test(location.hostname) && !(LOCAL.lan && LOCAL.lan.length) ? '<p class="small warn">This QR code points to “localhost”, which other phones can’t open. Open this page using this device’s Wi-Fi address instead (shown where you started the server).</p>' : ''}
         <button class="ghost small" data-act="copy" data-v="${esc(url)}">Copy invite link</button></div>
-      </section>
+      </section>`}
       <section class="card"><h3>Players · ${n}</h3><ul class="plist">${s.players.map((p) => `
         <li><span class="dot ${p.connected ? '' : 'off'}"></span><span class="grow">${esc(p.name)}${p.id === s.you ? ' <span class="muted">(you)</span>' : ''}</span>
         ${p.id === s.hostId ? '<span class="badge gold">Host</span>' : ''}
@@ -1025,6 +1334,12 @@
   function render() {
     document.body.classList.toggle('night', !!(state && state.game && state.game.type === 'mafia' && state.game.phase === 'night'));
     if (!session) return renderHome();
+    if (session.role === 'qguest' && session.pid && !(Guest.conn && Guest.conn.open)) {
+      app.innerHTML = `<div class="waiting"><h2>Disconnected from the host</h2>
+        <p class="muted">This happens when a phone locks or loses the Wi-Fi. Tap Reconnect and pair with the host again. You’ll get your seat and cards back.</p>
+        ${btn('Reconnect', 'qrejoin', {}, 'primary block big-btn')}${btn('Leave the game', 'cancel', {}, 'ghost block', { confirm: 'Leave this room?' })}</div>`;
+      return;
+    }
     if (!state) {
       app.innerHTML = `<div class="waiting"><div class="spinner"></div><h2>Joining room ${esc(session.code)}…</h2>
         <p class="muted">${esc(net.msg || 'Connecting to the host’s phone.')}</p>${btn('Cancel', 'cancel', {}, 'ghost')}</div>`;
@@ -1055,6 +1370,11 @@
     switch (d.act) {
       case 'host': return doHost();
       case 'join': return doJoin();
+      case 'qhost': return doHostOffline();
+      case 'qjoin': return doJoinOffline();
+      case 'qrejoin': return Pair.guestStart(session.name, session.pid);
+      case 'pairAdd': return Pair.hostAdd();
+      case 'install': if (installEvt) { installEvt.prompt(); installEvt = null; setTimeout(render, 500); } return;
       case 'cancel': return goHome('');
       case 'toggleRole': ui.roleOpen = !ui.roleOpen; return render();
       case 'toggleLog': ui.fullLog = !ui.fullLog; return render();
@@ -1102,6 +1422,15 @@
     if (session && session.role !== 'host' && /^[A-Z]{4}$/.test(hashCode) && hashCode !== session.code) setSession(null);
     if (session && (session.role === 'local') !== !!LOCAL) setSession(null); // saved session belongs to the other mode
     if (session && session.role === 'local') { Local.start(session.code, session.name, session.pid); keepAwake(); return; }
+    if (session && session.role === 'qhost') {
+      const room = store.get('lpg-host-room');
+      if (room && room.code === session.code) { Engine.normalize(room); Host.mode = 'qr'; Host.start(room, false); keepAwake(); return; }
+      setSession(null);
+    }
+    if (session && session.role === 'qguest') {
+      if (session.pid) { Object.assign(Guest, { mode: 'qr', name: session.name, pid: session.pid, code: session.code, stopped: false }); render(); return; }
+      setSession(null);
+    }
     if (session && typeof Peer === 'undefined') { ui.homeMsg = 'Networking failed to load. Check your internet connection and reload.'; setSession(null); }
     if (session && session.role === 'host') {
       const room = store.get('lpg-host-room');
@@ -1113,5 +1442,5 @@
   })();
 
   // test hook
-  window.__lpg = { Host, Guest, Local, get state() { return state; }, get net() { return net; }, act };
+  window.__lpg = { Host, Guest, Local, Pair, Codec, get state() { return state; }, get net() { return net; }, act };
 })();
