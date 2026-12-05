@@ -314,3 +314,25 @@ body.pairing { overflow: hidden; }
 .addp { background: var(--gold); color: #1b1200; border: 0; font-weight: 700; white-space: nowrap; }
 .offline-card { border-style: dashed; }
 .tip { margin-top: 10px; }
+
+/* ---------- hand strength helper ---------- */
+.hint .best { margin: 2px 0 8px; }
+.meter { margin: 6px 0 4px; }
+.meterrow { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.mlabel { font-family: var(--head); font-size: 24px; font-weight: 700; }
+.mpct { font-variant-numeric: tabular-nums; font-weight: 600; }
+.meterbar { position: relative; height: 14px; border-radius: 99px; background: var(--panel2); margin: 8px 0 6px; overflow: visible; }
+.meterbar i { display: block; height: 100%; border-radius: 99px; transition: width .4s; }
+.meterbar b { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--ink); opacity: .7; }
+.meter.vs .mlabel { color: var(--ok); } .meter.vs i { background: var(--ok); }
+.meter.s .mlabel { color: #9be38a; } .meter.s i { background: #7cc96b; }
+.meter.a .mlabel { color: var(--gold); } .meter.a i { background: var(--gold); }
+.meter.w .mlabel { color: var(--bad); } .meter.w i { background: var(--bad); }
+.draw { background: #1d3b2c; border-radius: 10px; padding: 8px 12px; }
+.ranks { list-style: none; padding: 0; margin: 10px 0 0; counter-reset: r; }
+.ranks li { counter-increment: r; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; padding: 7px 10px; border-radius: 10px; font-size: 15px; }
+.ranks li::before { content: counter(r) "."; color: var(--muted); width: 1.6em; }
+.ranks li span { color: var(--muted); font-size: 13px; }
+.ranks li.here { background: #f2b53b26; box-shadow: inset 3px 0 0 var(--gold); }
+.ranks li em { margin-left: auto; font-style: normal; font-size: 12px; font-weight: 700; color: #1b1200; background: var(--gold); border-radius: 99px; padding: 1px 8px; }
+@media (prefers-reduced-motion: reduce) { .meterbar i { transition: none; } }

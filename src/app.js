@@ -774,8 +774,8 @@
     const auto = Engine.mafiaAuto(n);
     const LBL = {
       mafia: { mafiaCount: ['Mafia players', (v) => (v ? v : `Auto (${auto})`)], doctor: ['Doctor'], detective: ['Detective'], reveal: ['Reveal roles when someone dies'] },
-      poker: { stack: ['Starting chips', (v) => v], blinds: ['Blinds', (v) => v], rebuy: ['Allow rebuys'] },
-      teenpatti: { stack: ['Starting chips', (v) => v], boot: ['Boot (everyone pays to play a hand)', (v) => v], potLimit: ['Pot limit', (v) => (v ? `${v * st.boot} (${v}× boot)` : 'No limit')], rebuy: ['Allow rebuys'] },
+      poker: { stack: ['Starting chips', (v) => v], blinds: ['Blinds', (v) => v], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'] },
+      teenpatti: { stack: ['Starting chips', (v) => v], boot: ['Boot (everyone pays to play a hand)', (v) => v], potLimit: ['Pot limit', (v) => (v ? `${v * st.boot} (${v}× boot)` : 'No limit')], rebuy: ['Allow rebuys'], hints: ['Show each player their hand strength (great for beginners)'] },
       blackjack: { stack: ['Starting chips', (v) => v], minBet: ['Minimum bet', (v) => `${v} (max ${v * 50})`], decks: ['Decks in the shoe', (v) => v], h17: ['Dealer hits soft 17'], rebuy: ['Allow rebuys'] },
     }[type];
     if (!LBL) return '';
@@ -1080,7 +1080,7 @@
       const slots = [0, 1, 2, 3, 4].map((i) => (h.board[i] ? card(h.board[i], 'md') : '<span class="pc empty md"></span>')).join('');
       top = `<section class="card felt"><div class="feltrow"><span class="eyebrow">Hand ${g.handNo} · ${h.street}</span><span class="pot">Pot ${chipsFmt(h.pot)}</span></div>
         <div class="board">${slots}</div></section>`;
-      if (me && me.hole) top += myCards(me.hole, me.best ? `<p class="center best">${esc(me.best)}</p>` : '');
+      if (me && me.hole) top += myCards(me.hole, me.best ? `<p class="center best">${esc(me.best)}</p>` : '') + pokerHints(g);
       top += pokerAction(g);
     } else top = betweenPanel(g, `Deal hand ${g.handNo + 1}`);
     return header() + top + pokerSeats(g) + standings(g) + logBox(g.log) + cardHostTools(g);
@@ -1138,9 +1138,10 @@
         <div class="stakes"><div><span class="eyebrow">Blind bet</span><b>${chipsFmt(h.stake)}</b></div><div><span class="eyebrow">Chaal (seen)</span><b>${chipsFmt(h.stake * 2)}</b></div>
         <div><span class="eyebrow">Pot limit</span><b>${h.potLimit ? chipsFmt(h.potLimit) : 'None'}</b></div></div></section>`;
       if (me && me.inHand) {
-        if (me.seen) top += myCards(me.cards, `<p class="center best">${esc(me.handName)}</p>`);
+        if (me.seen) top += myCards(me.cards, `<p class="center best">${esc(me.handName)}</p>`) + tpHints(g);
         else top += `<section class="card mine"><div class="eyebrow">Your cards · you’re playing blind</div><div class="hand">${[0, 1, 2].map(() => card(null, 'lg')).join('')}</div>
-          ${me.packed ? '' : btn('See my cards', 'see', {}, 'block', { confirm: 'Look at your cards? From now on you’re “seen” and bets cost double.' })}</section>`;
+          ${me.packed ? '' : btn('See my cards', 'see', {}, 'block', { confirm: 'Look at your cards? From now on you’re “seen” and bets cost double.' })}
+          ${g.settings.hints && !me.packed ? '<p class="small muted">You’re playing blind. See your cards to find out how strong your hand is.</p>' : ''}</section>`;
         if (me.reveals.length) top += `<section class="card"><div class="eyebrow">Side show (only you can see this)</div>${me.reveals.map((r) => `<div class="shown"><span class="grow"><b>${N(r.who)}</b><br><span class="small muted">${esc(r.name)}</span></span>${r.cards.map((c) => card(c, 'sm')).join('')}</div>`).join('')}</section>`;
       }
       top += tpAction(g);
@@ -1325,6 +1326,75 @@
     return header() + over + dead + tableBanner + news + panel + myHand + players + logBox(g.log) + tools;
   }
 
+  /* ======================= HAND STRENGTH (beginner helper) ======================= */
+  const Strength = { // estimates run after the screen draws, then fill in; cached per situation
+    cache: new Map(), busy: null,
+    get(key, compute) {
+      if (this.cache.has(key)) return this.cache.get(key);
+      if (this.busy !== key) {
+        this.busy = key;
+        setTimeout(() => {
+          let v = null; try { v = compute(); } catch (e) { console.warn(e); }
+          this.cache.set(key, v); if (this.cache.size > 60) this.cache.delete(this.cache.keys().next().value);
+          if (this.busy === key) this.busy = null;
+          render();
+        }, 30);
+      }
+      return undefined;
+    },
+  };
+  function meter(eq, opp) {
+    const fair = 1 / (opp + 1), r = eq / fair, pct = Math.round(eq * 100);
+    const [label, cls] = eq >= 0.8 || r >= 2.2 ? ['Very strong', 'vs'] : r >= 1.4 ? ['Strong', 's'] : r >= 0.85 ? ['Average', 'a'] : ['Weak', 'w'];
+    return `<div class="meter ${cls}"><div class="meterrow"><span class="mlabel">${label}</span><span class="mpct">${pct}% to win</span></div>
+      <div class="meterbar"><i style="width:${Math.max(2, pct)}%"></i><b style="left:${fair * 100}%" title="average hand"></b></div>
+      <p class="small muted">Against ${opp} other player${opp > 1 ? 's' : ''} still in, an average hand wins about ${Math.round(fair * 100)}% (the tick on the bar).</p></div>`;
+  }
+  const POKER_RANKS = [['Royal flush', 'A K Q J 10, all one suit'], ['Straight flush', 'five in a row, all one suit'], ['Four of a kind', 'Q Q Q Q'],
+    ['Full house', 'three of a kind + a pair: K K K 4 4'], ['Flush', 'any five of one suit'], ['Straight', 'five in a row: 8 7 6 5 4'],
+    ['Three of a kind', '7 7 7'], ['Two pair', 'J J + 3 3'], ['Pair', '10 10'], ['High card', 'nothing matches']];
+  const TP_RANKS = [['Trail', 'three of a kind: A A A is best'], ['Pure sequence', 'three in a row, same suit'], ['Sequence', 'three in a row: A-K-Q best, then A-2-3'],
+    ['Color', 'three of the same suit'], ['Pair', 'two of a rank'], ['High card', 'nothing matches']];
+  function ranksSheet(list, at) {
+    return `<button class="ghost block small" data-act="toggleRanks">${ui.ranks ? 'Hide hand rankings' : 'Show hand rankings (best to worst)'}</button>
+      ${ui.ranks ? `<ol class="ranks">${list.map(([n, ex], i) => `<li class="${i === at ? 'here' : ''}"><b>${n}</b> <span>${ex}</span>${i === at ? '<em>you</em>' : ''}</li>`).join('')}</ol>` : ''}`;
+  }
+  function preflopName(hole) {
+    const [a, b] = hole, W = { A: 'Ace', K: 'King', Q: 'Queen', J: 'Jack', T: 'Ten', 9: 'Nine', 8: 'Eight', 7: 'Seven', 6: 'Six', 5: 'Five', 4: 'Four', 3: 'Three', 2: 'Two' };
+    if (a[0] === b[0]) return `Pocket ${a[0] === '6' ? 'Sixes' : W[a[0]] + 's'}`;
+    const [hi, lo] = '23456789TJQKA'.indexOf(a[0]) > '23456789TJQKA'.indexOf(b[0]) ? [a, b] : [b, a];
+    return `${W[hi[0]]}–${W[lo[0]]} ${a[1] === b[1] ? 'suited' : 'offsuit'}`;
+  }
+  function pokerHints(g) {
+    const me = g.me, h = g.hand;
+    if (!g.settings.hints || !me.inHand || ui.cardsHidden) return '';
+    const opp = h.players.filter((id) => !h.folded[id] && id !== state.you).length;
+    if (!opp) return '';
+    const eq = Strength.get(['p', me.hole.join(), h.board.join(), opp].join('|'), () => CardGames.pokerEquity(me.hole, h.board, opp));
+    const draws = CardGames.pokerDraws(me.hole, h.board);
+    const sc = h.board.length ? CardGames.score7(me.hole.concat(h.board)) : (me.hole[0][0] === me.hole[1][0] ? [1] : [0]);
+    const at = sc[0] === 8 && sc[1] === 14 ? 0 : 9 - sc[0];
+    return `<section class="card hint"><div class="eyebrow">How strong is my hand?</div>
+      ${!h.board.length ? `<p class="best center">${esc(preflopName(me.hole))}</p>` : ''}
+      ${eq === undefined ? '<p class="small muted center">Working out your odds…</p>' : eq === null ? '' : meter(eq, opp)}
+      ${draws.map((d) => `<p class="small draw"><b>${d.kind}:</b> ${d.outs} cards still in the deck would complete it.</p>`).join('')}
+      ${!h.board.length ? '<p class="small muted">Before the shared cards come out, pairs, high cards (A, K, Q) and two cards of the same suit are good signs.</p>' : ''}
+      ${ranksSheet(POKER_RANKS, at)}</section>`;
+  }
+  function tpHints(g) {
+    const me = g.me, h = g.hand;
+    if (!g.settings.hints || !me.cards || me.packed || ui.cardsHidden) return '';
+    const opp = h.players.filter((id) => !h.packed[id] && id !== state.you).length;
+    const key = me.cards.join();
+    const pct = Strength.get('tpp|' + key, () => CardGames.tpPercentile(me.cards));
+    const eq = opp ? Strength.get(`tpe|${key}|${opp}`, () => CardGames.tpEquity(me.cards, opp)) : null;
+    const at = 6 - CardGames.tpScore(me.cards)[0];
+    return `<section class="card hint"><div class="eyebrow">How strong is my hand?</div>
+      ${pct === undefined ? '' : `<p class="center">Beats <b>${Math.round(pct * 100)}%</b> of all possible hands.</p>`}
+      ${eq === undefined ? '<p class="small muted center">Working out your odds…</p>' : eq === null ? '' : meter(eq, opp)}
+      ${ranksSheet(TP_RANKS, at)}</section>`;
+  }
+
   /* ======================= render loop ======================= */
   function phaseKey(g) {
     if (!g) return 'lobby';
@@ -1381,6 +1451,7 @@
       case 'toggleRules': ui.rules = !ui.rules; return render();
       case 'sel': ui.sel = d.v; return render();
       case 'toggleCards': ui.cardsHidden = !ui.cardsHidden; return render();
+      case 'toggleRanks': ui.ranks = !ui.ranks; return render();
       case 'raiseSet': ui.raiseTo = Number(d.v); return render();
       case 'lpick': {
         const i = Number(d.v); ui.picks = ui.picks || [];

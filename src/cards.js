@@ -346,8 +346,8 @@ var CardGames = (function (E) {
   }
   E.register('poker', {
     name: 'Texas Hold’em', min: 2, max: 10,
-    defaults: { stack: 1000, blinds: '10/20', rebuy: true },
-    options: { stack: [500, 1000, 2000, 5000], blinds: Object.keys(BLINDS), rebuy: [true, false] },
+    defaults: { stack: 1000, blinds: '10/20', rebuy: true, hints: true },
+    options: { stack: [500, 1000, 2000, 5000], blinds: Object.keys(BLINDS), rebuy: [true, false], hints: [true, false] },
     start(room) { const g = tableStart(room, 'poker', 2, 10, room.settings.poker); log(g, `Texas Hold’em: ${g.settings.stack} chips each, blinds ${g.settings.blinds}.`); pDeal(g); return g; },
     action: pAction, view: pView,
   });
@@ -514,8 +514,8 @@ var CardGames = (function (E) {
   }
   E.register('teenpatti', {
     name: 'Teen Patti', min: 2, max: 10,
-    defaults: { stack: 1000, boot: 10, potLimit: 100, rebuy: true },
-    options: { stack: [500, 1000, 2000, 5000], boot: [5, 10, 20, 50], potLimit: [0, 50, 100, 200, 500], rebuy: [true, false] },
+    defaults: { stack: 1000, boot: 10, potLimit: 100, rebuy: true, hints: true },
+    options: { stack: [500, 1000, 2000, 5000], boot: [5, 10, 20, 50], potLimit: [0, 50, 100, 200, 500], rebuy: [true, false], hints: [true, false] },
     start(room) {
       const g = tableStart(room, 'teenpatti', 2, 10, room.settings.teenpatti);
       log(g, `Teen Patti: ${g.settings.stack} chips each, boot ${g.settings.boot}${g.settings.potLimit ? `, pot limit ${g.settings.potLimit * g.settings.boot}` : ''}.`);
@@ -721,6 +721,101 @@ var CardGames = (function (E) {
     start: bjStart, action: bjAction, view: bjView,
   });
 
-  return { bestHand, eval5, tpScore, tpName, settlePots, cmp, show, bjTotal };
+  /* ======================= HAND-STRENGTH HELPERS (for new players) =======================
+   * Run on each player's own phone using only what that player can see: their cards, the
+   * shared board and how many opponents are still in. Estimates by dealing out random
+   * opponent hands thousands of times (Monte Carlo). */
+  const FULL_DECK = [...RANKS].flatMap((r) => [...'shdc'].map((x) => r + x));
+  function score7(cards) {
+    let best = null; const n = cards.length;
+    for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) for (let c = b + 1; c < n; c++) for (let d = c + 1; d < n; d++) for (let e = d + 1; e < n; e++) {
+      const s = eval5([cards[a], cards[b], cards[c], cards[d], cards[e]]);
+      if (!best || cmp(s, best) > 0) best = s;
+    }
+    return best;
+  }
+  function sampler(exclude) {
+    const deck = FULL_DECK.filter((c) => !exclude.includes(c));
+    return (k) => { // k distinct random cards (partial Fisher–Yates on a reused array)
+      for (let i = 0; i < k; i++) { const j = i + Math.floor(Math.random() * (deck.length - i)); const t = deck[i]; deck[i] = deck[j]; deck[j] = t; }
+      return deck.slice(0, k);
+    };
+  }
+  /* Chance to win (ties count as a share) against `opp` random opponent hands. */
+  function pokerEquity(hole, board, opp, iters) {
+    opp = Math.max(1, opp);
+    iters = iters || Math.max(400, Math.min(2000, Math.round(7000 / (opp + 1))));
+    const draw = sampler(hole.concat(board));
+    const need = 5 - board.length;
+    let won = 0;
+    for (let i = 0; i < iters; i++) {
+      const cards = draw(need + 2 * opp);
+      const b = board.concat(cards.slice(0, need));
+      const mine = score7(hole.concat(b));
+      let beaten = false, ties = 0;
+      for (let o = 0; o < opp && !beaten; o++) {
+        const c = cmp(score7([cards[need + 2 * o], cards[need + 2 * o + 1]].concat(b)), mine);
+        if (c > 0) beaten = true; else if (c === 0) ties++;
+      }
+      if (!beaten) won += 1 / (ties + 1);
+    }
+    return won / iters;
+  }
+  /* Draws still to come on the flop/turn: unseen cards that would complete a flush or straight. */
+  function hasStraight(cards) {
+    const v = new Set(cards.map(rv)); if (v.has(14)) v.add(1);
+    for (let hi = 14; hi >= 5; hi--) { let ok = true; for (let k = 0; k < 5; k++) if (!v.has(hi - k)) { ok = false; break; } if (ok) return true; }
+    return false;
+  }
+  function pokerDraws(hole, board) {
+    if (board.length < 3 || board.length > 4) return [];
+    const all = hole.concat(board);
+    const made = score7(all)[0];
+    const unseen = FULL_DECK.filter((c) => !all.includes(c));
+    const out = [];
+    if (made < 5) {
+      for (const suit of 'shdc') {
+        if (all.filter((c) => c[1] === suit).length === 4 && hole.some((c) => c[1] === suit)) {
+          out.push({ kind: 'Flush draw', outs: unseen.filter((c) => c[1] === suit).length });
+        }
+      }
+    }
+    if (made < 4 && !hasStraight(all)) {
+      const ranks = [...RANKS].filter((r) => { const c = r + 'x'; return hasStraight(all.concat(c)) && !hasStraight(board.concat(c)); });
+      const outs = unseen.filter((c) => ranks.includes(c[0])).length;
+      if (ranks.length) out.push({ kind: ranks.length >= 2 ? 'Open-ended straight draw' : 'Inside straight draw', outs });
+    }
+    return out;
+  }
+  /* Teen Patti: share of all 22,100 possible hands that yours beats (ties count half). */
+  let TP_ALL = null;
+  function tpPercentile(cards) {
+    if (!TP_ALL) {
+      TP_ALL = [];
+      for (let a = 0; a < 52; a++) for (let b = a + 1; b < 52; b++) for (let c = b + 1; c < 52; c++) TP_ALL.push(tpScore([FULL_DECK[a], FULL_DECK[b], FULL_DECK[c]]));
+    }
+    const me = tpScore(cards);
+    let below = 0, same = 0;
+    for (const s of TP_ALL) { const c = cmp(me, s); if (c > 0) below++; else if (c === 0) same++; }
+    return (below + (same - 1) / 2) / (TP_ALL.length - 1);
+  }
+  function tpEquity(cards, opp, iters) {
+    opp = Math.max(1, opp); iters = iters || 4000;
+    const draw = sampler(cards);
+    const mine = tpScore(cards);
+    let won = 0;
+    for (let i = 0; i < iters; i++) {
+      const d = draw(3 * opp);
+      let beaten = false, ties = 0;
+      for (let o = 0; o < opp && !beaten; o++) {
+        const c = cmp(tpScore(d.slice(3 * o, 3 * o + 3)), mine);
+        if (c > 0) beaten = true; else if (c === 0) ties++;
+      }
+      if (!beaten) won += 1 / (ties + 1);
+    }
+    return won / iters;
+  }
+
+  return { bestHand, eval5, score7, tpScore, tpName, settlePots, cmp, show, bjTotal, pokerEquity, pokerDraws, tpPercentile, tpEquity };
 })(typeof Engine !== 'undefined' ? Engine : require('./engine.js'));
 if (typeof module !== 'undefined') module.exports = CardGames;

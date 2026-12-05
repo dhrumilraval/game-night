@@ -1,12 +1,12 @@
 {
   "name": "game-night",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Secret Hitler, Mafia, Texas Hold'em, Teen Patti, Blackjack and Liar's Deck for the phones in the room. Online, or offline over a hotspot with QR pairing or a local server.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "build": "node build.js",
-    "test": "node test/engine.test.js && node test/cards.test.js && node test/blackjack.test.js && node test/liars.test.js",
+    "test": "node test/engine.test.js && node test/cards.test.js && node test/blackjack.test.js && node test/liars.test.js && node test/strength.test.js",
     "test:offline": "node test/e2e-offline.js && node test/e2e-blackjack.js && node test/e2e-liars.js && node test/e2e-qr.js",
     "test:online": "node test/servers.js & sleep 2 && node test/e2e.js && node test/e2e-cards.js"
   },
