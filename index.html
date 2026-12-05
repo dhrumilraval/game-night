@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta name="gn-build" content="b7ffe10e3aa0">
+<meta name="gn-build" content="bf86c5a04ffc">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#121015">
@@ -411,6 +411,12 @@ li.turn[data-anim] { animation: glow .7s ease-out both; }
 body.has-dock #app { padding-bottom: calc(170px + env(safe-area-inset-bottom)); }
 body.has-dock #toast { top: calc(14px + env(safe-area-inset-top)); bottom: auto; }
 
+.dock .rowx { display: grid; gap: 8px; margin-bottom: 8px; }
+.dock .rowx.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.dock .rowx.n3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.dock .rowx button { min-height: 44px; padding: 4px 6px; font-size: 14px; line-height: 1.15; }
+.dock .rowx small { display: block; font-size: 11px; opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dockhint.left { text-align: left; margin: 0 0 8px; font-size: 13px; }
 
 </style>
 
@@ -5771,12 +5777,14 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
     } else top = betweenPanel(g, `Deal hand ${g.handNo + 1} (boot ${chipsFmt(g.stakes ? g.stakes.next : g.settings.boot)})`);
     return header() + leftNote(g) + top + tpSeats(g) + standings(g) + logBox(g.log) + (g.phase === 'over' ? '' : cardHostTools(g));
   }
+  /* Teen Patti actions live in the bar pinned to the bottom of the screen, like poker. */
   function tpAction(g) {
     const h = g.hand, me = g.me;
     if (me && me.sideshowFrom) {
-      return `<section class="card panel act"><h2>${N(me.sideshowFrom)} wants a side show</h2>
-        <p>If you accept, you both see each other’s cards privately and the weaker hand packs. On a tie, ${N(me.sideshowFrom)} packs.</p>
-        <div class="row">${btn('Accept', 'sideshowReply', { accept: true }, 'primary')}${btn('Refuse', 'sideshowReply', { accept: false }, '')}</div></section>`;
+      dock = `<div class="dockinfo"><span><b>${N(me.sideshowFrom)} wants a side show</b></span></div>
+        <p class="dockhint left">If you accept, you both see each other’s cards privately and the weaker hand packs. On a tie, ${N(me.sideshowFrom)} packs.</p>
+        <div class="row2">${btn('Refuse', 'sideshowReply', { accept: false }, '')}${btn('Accept', 'sideshowReply', { accept: true }, 'primary')}</div>`;
+      return '';
     }
     const L = me && me.legal;
     if (!L) {
@@ -5786,12 +5794,17 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
     }
     const word = L.seen ? 'Chaal' : 'Blind';
     const allIn = L.bet >= L.stack;
-    return `<section class="card panel act"><h2>Your move</h2><p class="small muted">Stack ${chipsFmt(L.stack)} · you’re ${L.seen ? 'seen' : 'blind'}</p>
-      <div class="row">${btn(allIn ? `${word} ${chipsFmt(L.stack)} (all in)` : `${word} ${chipsFmt(L.bet)}`, 'bet', { raise: false }, 'primary')}
-        ${L.canRaise ? btn(`Raise ${chipsFmt(L.raise)}`, 'bet', { raise: true }, 'gold-o') : ''}</div>
-      ${L.canShow ? btn(`Show (${chipsFmt(Math.min(L.showCost, L.stack))})`, 'show', {}, 'block', { confirm: 'Pay to show? Both hands are revealed and the best wins. You lose a tie.' }) : ''}
-      ${L.sideshowWith && L.stack >= L.sideshowCost ? btn(`Side show with ${N(L.sideshowWith)} (${chipsFmt(L.sideshowCost)})`, 'sideshow', {}, 'block') : ''}
-      ${btn('Pack', 'pack', {}, 'danger block', { confirm: 'Pack (fold) this hand?' })}</section>`;
+    const extra = [
+      !L.seen ? btn('See cards', 'see', {}, '', { confirm: 'Look at your cards? From now on you’re “seen” and bets cost double.' }) : '',
+      L.canShow ? btn(`Show<small>${chipsFmt(Math.min(L.showCost, L.stack))}</small>`, 'show', {}, '', { confirm: 'Pay to show? Both hands are revealed and the best wins. You lose a tie.' }) : '',
+      L.sideshowWith && L.stack >= L.sideshowCost ? btn(`Side show<small>with ${N(L.sideshowWith)} · ${chipsFmt(L.sideshowCost)}</small>`, 'sideshow', {}, '') : '',
+    ].filter(Boolean);
+    dock = `<div class="dockinfo"><span><b>Your move</b></span><span class="muted">Stack ${chipsFmt(L.stack)} · you’re ${L.seen ? 'seen' : 'blind'}</span></div>
+      ${extra.length ? `<div class="rowx n${extra.length}">${extra.join('')}</div>` : ''}
+      <div class="row3 ${L.canRaise ? '' : 'two'}">${btn('Pack', 'pack', {}, 'danger', { confirm: 'Pack (fold) this hand?' })}
+        ${btn(allIn ? `${word} ${chipsFmt(L.stack)}<small>all in</small>` : `${word} ${chipsFmt(L.bet)}`, 'bet', { raise: false }, 'primary')}
+        ${L.canRaise ? btn(`Raise<small>${chipsFmt(L.raise)}</small>`, 'bet', { raise: true }, 'gold-o') : ''}</div>`;
+    return '';
   }
   function tpSeats(g) {
     const h = g.hand;
@@ -6073,7 +6086,7 @@ if (typeof module !== 'undefined') module.exports = LiarsDeck;
       .replace('<li class="turn', `<li ${A('turn:' + ui.key, 700)} class="turn`)
       .replace('<div class="rolecard ', `<div ${A('role:' + (g && g.id) + ':' + ui.roleOpen, 360)} class="rolecard `);
     app.innerHTML = `<div class="screen" ${A('screen:' + (g ? g.id : 'lobby:' + state.code), 260)}>${html}</div>` +
-      (dock ? `<div class="dock ${g.hand && g.hand.turn === state.you ? 'mine' : ''}"><div class="dockin">${dock}</div></div>` : '');
+      (dock ? `<div class="dock ${g.hand && (g.hand.turn === state.you || (g.me && g.me.sideshowFrom)) ? 'mine' : ''}"><div class="dockin">${dock}</div></div>` : '');
     document.body.classList.toggle('has-dock', !!dock);
     window.scrollTo(0, y);
     autoAct(g);

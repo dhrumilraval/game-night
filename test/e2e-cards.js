@@ -113,7 +113,7 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
   await act(host, 'start', {});
   await waitFor(async () => { for (const p of phones) { const s = await st(p); if (!s.game || s.game.type !== 'teenpatti') return false; } return true; }, 10000, 'tp started');
   for (const p of phones) assert.strictEqual((await st(p)).game.me.cards, null, 'cards hidden until seen');
-  let tpHands = 0, seenShot = false, sideshows = 0, shot2 = false;
+  let tpHands = 0, tpDockChecked = false, seenShot = false, sideshows = 0, shot2 = false;
   const t0 = Date.now();
   while (tpHands < 6 && Date.now() - t0 < 150000) {
     const g = (await st(host)).game;
@@ -127,6 +127,18 @@ const pick = (a) => a[Math.floor(Math.random() * a.length)];
       if (!h) break;
       if (me.sideshowFrom) { await tap(ph, Math.random() < 0.6 ? '[data-act=sideshowReply][data-payload*=true]' : '[data-act=sideshowReply][data-payload*=false]'); sideshows++; break; }
       if (h.turn !== s.you) continue;
+      if (!tpDockChecked) { // Pack | Chaal | Raise in one row, pinned to the bottom, visible without scrolling
+        const bar = await ph.page.evaluate(() => {
+          const d = document.querySelector('.dock.mine'); if (!d) return null;
+          const b = [...d.querySelectorAll('.row3 button')].map((x) => { const q = x.getBoundingClientRect(); return { act: x.dataset.act, top: Math.round(q.top), bottom: q.bottom }; });
+          return { pos: getComputedStyle(d).position, vh: innerHeight, b };
+        });
+        assert(bar && bar.pos === 'fixed', 'teen patti action bar pinned');
+        assert.strictEqual(bar.b[0].act, 'pack'); assert.strictEqual(bar.b[1].act, 'bet');
+        assert(new Set(bar.b.map((x) => x.top)).size === 1 && bar.b.every((x) => x.bottom <= bar.vh), 'one row, on screen');
+        await ph.page.screenshot({ path: 'test/shots/16-tp-dock.png' });
+        tpDockChecked = true;
+      }
       if (!me.seen && Math.random() < 0.4) {
         await tap(ph, '[data-act=see]');
         await waitFor(async () => (await st(ph)).game.me.cards, 5000, 'cards revealed');
